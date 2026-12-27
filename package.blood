@@ -1,4 +1,11 @@
 Package {
     name: "vsr"
     version: "0.1.0"
+    batches: [
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: ["src/*_tests.blood", "src/bench.blood"]
+        }
+    ]
 }
