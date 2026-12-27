@@ -7,5 +7,9 @@ Package {
             marks: [.Test, .Leaf]
             include: ["src/*_tests.blood", "src/bench.blood"]
         }
+        Batch {
+            name: "lib"
+            include: ["src/*.blood"]
+        }
     ]
 }
