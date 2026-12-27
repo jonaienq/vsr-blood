@@ -1,0 +1,235 @@
+namespace aorta_vsr
+
+/// WAL frame magic `"AVAW"` in little-endian u32.
+pub const WAL_MAGIC: u32 = 0x5741_5641u32
+
+/// WAL format version.
+pub const WAL_VERSION: u16 = 1u16
+
+/// Fixed WAL frame header size in bytes (60 body bytes + 4-byte header CRC32C).
+pub const WAL_HEADER_BYTES: u64 = 64u64
+
+/// File offset record for one WAL frame (enables in-place PAR bitrot healing).
+@derive(Copy, Eq, Show)
+pub struct WalOffset {
+    pub op: u64
+    pub offset: u64
+    pub payload_len: u64
+}
+
+/// Outcome of scanning and recovering a WAL file.
+///
+/// Distinguishes:
+/// - `entries`: valid hash-checked `LogEntry` records recovered from disk.
+/// - `corrupted_ops`: interior/known-slot entries whose payload checksum failed (PAR bitrot —
+///   NOT truncated; caller triggers peer repair!).
+/// - `torn_tail_bytes`: incomplete bytes truncated at EOF from a power-loss crash.
+@derive(Eq, Show)
+pub struct WalRecovery {
+    pub entries: Vec<LogEntry>
+    pub offsets: Vec<WalOffset>
+    pub corrupted_ops: Vec<u64>
+    pub torn_tail_bytes: u64
+    pub valid_end_offset: u64
+}
+
+/// Linear, capability-safe WAL backed by `std.sys.Fs` (`write_at`, `read_at`, `SyncMode.Ordered`).
+/// Runs identically on host storage and inside `std.sim.SimFs` crash-cut sweeps.
+pub linear struct Wal {
+    priv fd: std.os.Fd
+    pub group_id: u16
+    pub write_offset: u64
+}
+
+/// Serializes one WAL frame (64-byte header with header CRC32C + payload bytes) into `out`.
+pub fn encode_wal_frame(group_id: u16, entry: LogEntry, mut out: std.bytes.Bytes) {
+    let hdr_start = out.len()
+    out.push_u32_le(WAL_MAGIC)
+    out.push_u16_le(WAL_VERSION)
+    out.push_u16_le(group_id)
+    out.push_u64_le(entry.op)
+    out.push_u64_le(entry.view)
+    out.push_u64_le(entry.parent_checksum)
+    out.push_u64_le(entry.checksum)
+    out.push_u64_le(entry.leader_ts_ms)
+    out.push_u64_le(entry.client_req_id)
+    out.push_u32_le(entry.payload.len().to_u32())
+    let hcrc = std.hash.crc32c(out.view_range(hdr_start, hdr_start + 60u64))
+    out.push_u32_le(hcrc)
+    out.push_bytes(entry.payload.view_of())
+}
+
+/// Opens or creates a WAL file at `path` for `group_id`, positioning `write_offset` at EOF.
+pub fn Wal.open(path: str, group_id: u16) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    match try std.sys.Fs.size(fd) {
+        .Ok(sz) => Wal { fd, group_id, write_offset: sz },
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+/// Appends one `LogEntry` to the WAL and returns its starting file offset.
+/// Call `Wal.sync` to flush a group-commit batch with `SyncMode.Ordered` (`fdatasync`).
+pub fn Wal.append(
+    mut w: Wal,
+    entry: LogEntry,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.with_capacity(WAL_HEADER_BYTES + entry.payload.len())
+    encode_wal_frame(w.group_id, entry, mut frame)
+    let off = w.write_offset
+    let written = std.sys.Fs.write_at(w.fd, off, frame.view_of())?
+    w.write_offset = off + written
+    off
+}
+
+/// Appends a batch of `LogEntry` items in a single `write_at` syscall for group commit.
+pub fn Wal.append_batch(
+    mut w: Wal,
+    entries: [LogEntry],
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total_bytes: u64 = 0u64
+    for i in 0u64..entries.len() {
+        total_bytes += WAL_HEADER_BYTES + entries[i].payload.len()
+    }
+    if total_bytes == 0u64 {
+        return w.write_offset
+    }
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    for i in 0u64..entries.len() {
+        encode_wal_frame(w.group_id, entries[i], mut buf)
+    }
+    let off = w.write_offset
+    let written = std.sys.Fs.write_at(w.fd, off, buf.view_of())?
+    w.write_offset = off + written
+    off
+}
+
+/// Overwrites an existing frame in place (PAR/CTRL bitrot healing) and syncs durably.
+pub fn Wal.repair_at(
+    mut w: Wal,
+    offset: u64,
+    entry: LogEntry,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.with_capacity(WAL_HEADER_BYTES + entry.payload.len())
+    encode_wal_frame(w.group_id, entry, mut frame)
+    let _ = std.sys.Fs.write_at(w.fd, offset, frame.view_of())?
+    std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+}
+
+/// Flushes written WAL bytes to disk using `SyncMode.Ordered` (`fdatasync` on Linux).
+pub fn Wal.sync(w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+}
+
+/// Closes the linear WAL file handle.
+pub fn Wal.close(move w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Wal { fd, .. } = move w
+    std.sys.Fs.close(move fd)?
+}
+
+/// Closes the linear WAL file handle, ignoring close errors (suitable for `errdefer`).
+pub fn Wal.close_quiet(move w: Wal) needs { std.sys.Fs } {
+    let Wal { fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Scans `w`, validating every frame with header CRC32C and entry chained checksum.
+///
+/// - Cleanly truncates an incomplete torn tail at EOF (crash mid-append).
+/// - Never truncates past an interior bitrot frame whose header CRC32C is intact: records its
+///   `op` in `corrupted_ops` and continues scanning so healthy entries survive for PAR healing.
+pub fn Wal.recover(mut w: Wal) -> WalRecovery needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file_size = std.sys.Fs.size(w.fd)?
+    let entries: Vec<LogEntry> = []
+    let offsets: Vec<WalOffset> = []
+    let corrupted_ops: Vec<u64> = []
+    let pos: u64 = 0u64
+    let hdr_buf = std.bytes.Bytes.with_capacity(WAL_HEADER_BYTES)
+    let pay_buf = std.bytes.Bytes.new()
+
+    while pos < file_size {
+        if file_size - pos < WAL_HEADER_BYTES {
+            // Incomplete header at EOF: torn write from crash.
+            break
+        }
+        hdr_buf.clear()
+        let got_hdr = std.sys.Fs.read_at(w.fd, pos, WAL_HEADER_BYTES, mut hdr_buf)?
+        if got_hdr < WAL_HEADER_BYTES {
+            break
+        }
+        let hview = hdr_buf.view_of()
+        let hr = std.bytes.Reader.new(hview)
+        let .Some(magic) = hr.u32_le() else { break }
+        let .Some(version) = hr.u16_le() else { break }
+        let .Some(gid) = hr.u16_le() else { break }
+        let .Some(op) = hr.u64_le() else { break }
+        let .Some(view) = hr.u64_le() else { break }
+        let .Some(parent_checksum) = hr.u64_le() else { break }
+        let .Some(checksum) = hr.u64_le() else { break }
+        let .Some(leader_ts_ms) = hr.u64_le() else { break }
+        let .Some(client_req_id) = hr.u64_le() else { break }
+        let .Some(plen_u32) = hr.u32_le() else { break }
+        let .Some(stored_hcrc) = hr.u32_le() else { break }
+
+        let calc_hcrc = std.hash.crc32c(hview[0u64..60u64])
+        if magic != WAL_MAGIC || version != WAL_VERSION || gid != w.group_id || calc_hcrc != stored_hcrc {
+            // Header itself is torn or uninitialized at EOF.
+            break
+        }
+
+        let plen = plen_u32.to_u64()
+        if plen > MAX_FRAME_BYTES || pos + WAL_HEADER_BYTES + plen > file_size {
+            // Payload truncated at EOF: torn write.
+            break
+        }
+
+        pay_buf.clear()
+        if plen > 0u64 {
+            let got_p = std.sys.Fs.read_at(w.fd, pos + WAL_HEADER_BYTES, plen, mut pay_buf)?
+            if got_p < plen {
+                break
+            }
+        }
+        let pslice = pay_buf.view_of()
+        let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+        for i in 0u64..pslice.len() {
+            payload.push(pslice[i])
+        }
+        let entry = LogEntry {
+            op,
+            view,
+            parent_checksum,
+            checksum,
+            leader_ts_ms,
+            client_req_id,
+            payload,
+        }
+        let next_pos = pos + WAL_HEADER_BYTES + plen
+        if verify_entry_checksum(w.group_id, entry) {
+            entries.push(move entry)
+            offsets.push(WalOffset { op, offset: pos, payload_len: plen })
+        } else {
+            // Header CRC matched (complete frame on disk), payload checksum failed => PAR bitrot!
+            corrupted_ops.push(op)
+            offsets.push(WalOffset { op, offset: pos, payload_len: plen })
+        }
+        pos = next_pos
+    }
+
+    let torn = file_size - pos
+    if torn > 0u64 {
+        std.sys.Fs.truncate(w.fd, pos)?
+        std.sys.Fs.sync(w.fd, std.os.SyncMode.Ordered)?
+    }
+    w.write_offset = pos
+    WalRecovery {
+        entries,
+        offsets,
+        corrupted_ops,
+        torn_tail_bytes: torn,
+        valid_end_offset: pos,
+    }
+}

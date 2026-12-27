@@ -1,0 +1,110 @@
+namespace aorta_vsr
+
+/// Multi-group VSR+ coordinator managing `G` independent consensus groups over all 16,384 Redis
+/// hash-slots on one cluster node (decoupled from local CPU core count `N`).
+pub struct MultiVsr {
+    pub router: ClusterRouter
+    pub replica_id: u8
+    pub groups: Vec<Replica>
+}
+
+/// Initializes a `MultiVsr` node hosting `num_groups` independent VSR+ groups.
+pub fn MultiVsr.new(
+    replica_id: u8,
+    cluster_size: u8,
+    num_groups: u16,
+    num_cores: u16,
+    commit_mode: CommitMode,
+) -> MultiVsr {
+    let router = ClusterRouter.new(num_groups, num_cores, cluster_size)
+    let g_count = router.num_groups.to_u64()
+    let groups: Vec<Replica> = Vec.with_capacity<Replica>(g_count)
+    for g in 0u64..g_count {
+        let cfg = Config {
+            group_id: g.to_u16(),
+            replica_id,
+            cluster_size: router.num_nodes,
+            commit_mode,
+        }
+        groups.push(Replica.new(cfg))
+    }
+    MultiVsr { router, replica_id, groups }
+}
+
+/// Returns the number of consensus groups hosted by this node.
+pub fn MultiVsr.group_count(m: MultiVsr) -> u16 {
+    m.router.num_groups
+}
+
+/// Checks whether a linearizable read for `key` can be served locally in 0 RTT on its owning group.
+pub fn MultiVsr.check_read_key(m: MultiVsr, key: [u8], now_ms: u64) -> ReadGate {
+    let gid = m.router.group_for_key(key).to_u64()
+    let kh = std.hash.wyhash(key, 0x9e37_79b9_7f4a_7c15u64)
+    m.groups[gid].check_read(kh, now_ms)
+}
+
+/// Proposes a single-key write routed deterministically through `ClusterRouter`.
+pub fn MultiVsr.propose_key(
+    mut m: MultiVsr,
+    key: [u8],
+    move payload: Vec<u8>,
+    client_req_id: u64,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> (u16, u64) fails { ProposeError } {
+    let gid = m.router.group_for_key(key)
+    let kh = std.hash.wyhash(key, 0x9e37_79b9_7f4a_7c15u64)
+    let keys: [u64; 1] = [kh]
+    let op = m.groups[gid.to_u64()].propose(
+        move payload,
+        keys,
+        client_req_id,
+        now_ms,
+        mut effects,
+    )?
+    (gid, op)
+}
+
+/// Routes an inbound protocol message to its owning group's `Replica`.
+pub fn MultiVsr.on_message(
+    mut m: MultiVsr,
+    move msg: Message,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    let gid: u16 = match msg {
+        Message.Prepare { group_id, .. } => group_id,
+        Message.PrepareOk { group_id, .. } => group_id,
+        Message.Commit { group_id, .. } => group_id,
+        Message.HeartbeatOk { group_id, .. } => group_id,
+        Message.RequestPrepare { group_id, .. } => group_id,
+        Message.StartViewChange { group_id, .. } => group_id,
+        Message.DoViewChange { group_id, .. } => group_id,
+        Message.StartView { group_id, .. } => group_id,
+    }
+    let idx = gid.to_u64()
+    if idx < m.groups.len() {
+        m.groups[idx].on_message(move msg, now_ms, mut effects)
+    }
+}
+
+/// Advances timers across all `G` groups on this node.
+pub fn MultiVsr.on_tick(mut m: MultiVsr, now_ms: u64, mut effects: Vec<Effect>) {
+    for i in 0u64..m.groups.len() {
+        m.groups[i].on_tick(now_ms, mut effects)
+    }
+}
+
+/// Delivers a local WAL durability notification to `group_id`.
+pub fn MultiVsr.on_wal_written(
+    mut m: MultiVsr,
+    group_id: u16,
+    op: u64,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    let idx = group_id.to_u64()
+    if idx < m.groups.len() {
+        m.groups[idx].on_wal_written(op, now_ms, mut effects)
+    }
+}

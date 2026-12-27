@@ -1,0 +1,113 @@
+namespace aorta_vsr
+
+/// Benchmarks Redis 16,384 CRC16 hash-slot extraction (`{hashtag}` fast path).
+pub fn bench_redis_hash_slot(mut b: std.perf.Bencher) -> u64 {
+    let key = std.bytes.of_str("{tenant:42}:session:abcdef0123456789")
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(redis_hash_slot(key.view_of()).to_u64())
+    }
+    acc
+}
+
+/// Benchmarks Dirty Key Tracker mark + lookup + commit release cycle (zero alloc).
+pub fn bench_dkt_cycle(mut b: std.perf.Bencher) -> u64 {
+    let dkt = DirtyKeyTracker.new(1024u64)
+    let op: u64 = 1u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let kh = op.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+        let _ = dkt.mark_dirty(kh, op)
+        acc = acc.wrapping_add(dkt.dirty_op(kh, op - 1u64))
+        dkt.release_committed(op)
+        op = op.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Benchmarks binary wire encode + decode round-trip for a 64-byte `Prepare` message.
+pub fn bench_wire_prepare_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let payload = std.bytes.of_str("SET user:00000001:profile 0123456789abcdef0123456789abcdef012345")
+    let ck = compute_entry_checksum(0u16, 1u64, 0u64, 0u64, 1000u64, 1u64, payload.view_of())
+    let msg = Message.Prepare {
+        group_id: 0u16,
+        view: 0u64,
+        from: 0u8,
+        commit_op: 0u64,
+        entry: LogEntry {
+            op: 1u64,
+            view: 0u64,
+            parent_checksum: 0u64,
+            checksum: ck,
+            leader_ts_ms: 1000u64,
+            client_req_id: 1u64,
+            payload,
+        },
+    }
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        buf.clear()
+        if (try encode_message(msg, mut buf)) is .Ok(_) {
+            if (try decode_message(buf.view_of())) is .Ok((_, n)) {
+                acc = acc.wrapping_add(n)
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmarks RF=1 single-node propose-to-commit throughput (0-RTT fast path).
+pub fn bench_rf1_propose_commit(mut b: std.perf.Bencher) -> u64 {
+    let r = Replica.new(Config {
+        group_id: 0u16,
+        replica_id: 0u8,
+        cluster_size: 1u8,
+        commit_mode: CommitMode.QuorumRam,
+    })
+    let effects: Vec<Effect> = Vec.with_capacity<Effect>(8u64)
+    let kh: [u64; 1] = [0x1234_5678u64]
+    let seq: u64 = 1u64
+    let acc: u64 = 0u64
+    while b.step() {
+        effects.clear()
+        if (try r.propose(std.bytes.of_str("SET k v"), kh, seq, seq, mut effects)) is .Ok(op) {
+            acc = acc.wrapping_add(op)
+        }
+        seq = seq.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Benchmarks RF=3 Quorum-RAM full propose -> Prepare -> PrepareOk -> Commit round-trip in memory.
+pub fn bench_rf3_quorum_ram_commit(mut b: std.perf.Bencher) -> u64 {
+    let r0 = Replica.new(Config { group_id: 0u16, replica_id: 0u8, cluster_size: 3u8, commit_mode: CommitMode.QuorumRam })
+    let r1 = Replica.new(Config { group_id: 0u16, replica_id: 1u8, cluster_size: 3u8, commit_mode: CommitMode.QuorumRam })
+    let kh: [u64; 1] = [0xabcd_ef01u64]
+    let seq: u64 = 1u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let eff0: Vec<Effect> = Vec.with_capacity<Effect>(4u64)
+        let eff1: Vec<Effect> = Vec.with_capacity<Effect>(4u64)
+        let eff_ack: Vec<Effect> = Vec.with_capacity<Effect>(4u64)
+        if (try r0.propose(std.bytes.of_str("SET k v"), kh, seq, seq, mut eff0)) is .Ok(_) {
+            for e in move eff0 {
+                if e is Effect.Send { to, msg } {
+                    if to == 1u8 {
+                        r1.on_message(move msg, seq, mut eff1)
+                    }
+                }
+            }
+            for e1 in move eff1 {
+                if e1 is Effect.Send { to, msg } {
+                    if to == 0u8 {
+                        r0.on_message(move msg, seq, mut eff_ack)
+                    }
+                }
+            }
+            acc = acc.wrapping_add(r0.commit_op)
+        }
+        seq = seq.wrapping_add(1u64)
+    }
+    acc
+}

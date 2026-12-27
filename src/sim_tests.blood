@@ -1,0 +1,465 @@
+namespace aorta_vsr
+
+test "rf1_single_node_fast_path_and_dkt" {
+    // QuorumRam: commits synchronously in 0 network messages.
+    let sim = SimCluster.new(1u64, 0u16, 1u8, CommitMode.QuorumRam, FaultConfig {})
+    assert sim.replicas[0u64].check_read(42u64, sim.now_ms) is .Allowed
+    let k1: [u64; 1] = [42u64]
+    let op1 = sim.propose_on(0u8, std.bytes.of_str("SET a 1"), k1, 1u64)
+    assert op1 == .Ok(1u64)
+    assert sim.total_messages_sent == 0u64
+    assert sim.replicas[0u64].commit_op == 1u64
+    assert sim.replicas[0u64].check_read(42u64, sim.now_ms) is .Allowed
+    assert sim.verify_invariants()
+
+    // QuorumDurable RF=1: key 42 fences until local WAL completes, while clean key 99 reads in 0 RTT!
+    let dsim = SimCluster.new(2u64, 0u16, 1u8, CommitMode.QuorumDurable, FaultConfig { wal_min_ms: 4u64, wal_max_ms: 4u64 })
+    let op_d = dsim.propose_on(0u8, std.bytes.of_str("SET a 2"), k1, 2u64)
+    assert op_d == .Ok(1u64)
+    assert dsim.replicas[0u64].commit_op == 0u64
+    assert dsim.replicas[0u64].check_read(42u64, dsim.now_ms) is .FenceOnOp { op: 1u64 }
+    assert dsim.replicas[0u64].check_read(99u64, dsim.now_ms) is .Allowed
+    dsim.run_steps(5u64, 2u64)
+    assert dsim.replicas[0u64].commit_op == 1u64
+    assert dsim.replicas[0u64].check_read(42u64, dsim.now_ms) is .Allowed
+    assert dsim.verify_invariants()
+}
+
+test "vopr_rf3_pipelined_loss_reorder_dup" (seed: u64) {
+    let faults = FaultConfig {
+        drop_pct: 20u64,
+        dup_pct: 15u64,
+        min_delay_ms: 1u64,
+        max_delay_ms: 18u64,
+    }
+    let sim = SimCluster.new(seed, 0u16, 3u8, CommitMode.QuorumRam, faults)
+    // Warm up leader lease via initial heartbeats.
+    sim.run_steps(20u64, 10u64)
+
+    // Pipeline 40 writes rapidly with 20% drops & reordering (forces out-of-order buffering + NACK repair).
+    let proposed: u64 = 0u64
+    for i in 1u64..=40u64 {
+        let kh: [u64; 1] = [i * 131u64]
+        if sim.find_primary() is .Some(p) {
+            if sim.propose_on(p, std.bytes.of_str("SET k$i v$i"), kh, i) is .Ok(_) {
+                proposed += 1u64
+            }
+        }
+        sim.step(5u64)
+    }
+
+    // Drop fault rate to 0 to let final repairs settle and assert full convergence.
+    sim.faults = FaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 1u64, max_delay_ms: 4u64 }
+    sim.run_steps(80u64, 15u64)
+
+    assert proposed >= 30u64
+    assert sim.verify_invariants()
+    assert sim.replicas[0u64].commit_op == proposed
+    assert sim.replicas[1u64].commit_op == proposed
+    assert sim.replicas[2u64].commit_op == proposed
+}
+
+test "vopr_rf3_quorum_durable_async_wal" (seed: u64) {
+    let faults = FaultConfig {
+        drop_pct: 10u64,
+        dup_pct: 10u64,
+        min_delay_ms: 1u64,
+        max_delay_ms: 10u64,
+        wal_min_ms: 2u64,
+        wal_max_ms: 8u64,
+    }
+    let sim = SimCluster.new(seed + 100u64, 1u16, 3u8, CommitMode.QuorumDurable, faults)
+    sim.run_steps(20u64, 10u64)
+
+    // Group 1 starts with preferred primary = node 1.
+    assert sim.replicas[1u64].is_primary()
+    let proposed: u64 = 0u64
+    for i in 1u64..=25u64 {
+        let kh: [u64; 1] = [i]
+        if sim.find_primary() is .Some(p) {
+            if sim.propose_on(p, std.bytes.of_str("INCR c$i"), kh, i) is .Ok(_) {
+                proposed += 1u64
+            }
+        }
+        sim.step(10u64)
+    }
+
+    sim.faults = FaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 1u64, max_delay_ms: 3u64, wal_min_ms: 1u64, wal_max_ms: 2u64 }
+    sim.run_steps(80u64, 15u64)
+
+    assert proposed >= 20u64
+    assert sim.verify_invariants()
+    for r in 0u64..3u64 {
+        assert sim.replicas[r].commit_op == proposed
+    }
+}
+
+test "vopr_rf3_partition_failover_lease_safety_and_heal" (seed: u64) {
+    let faults = FaultConfig { drop_pct: 5u64, dup_pct: 5u64, min_delay_ms: 1u64, max_delay_ms: 5u64 }
+    let sim = SimCluster.new(seed + 200u64, 0u16, 3u8, CommitMode.QuorumRam, faults)
+    sim.run_steps(15u64, 10u64)
+
+    // Commit 10 writes under view 0 (primary = 0).
+    for i in 1u64..=10u64 {
+        let kh: [u64; 1] = [i]
+        let _ = sim.propose_on(0u8, std.bytes.of_str("v0:$i"), kh, i)
+        sim.run_steps(4u64, 5u64)
+    }
+    sim.run_steps(20u64, 10u64)
+    assert sim.replicas[0u64].commit_op == 10u64
+    // Primary 0 has an active 0-RTT read lease before partition.
+    assert sim.replicas[0u64].check_read(999u64, sim.now_ms) is .Allowed
+
+    // Partition old primary 0 from {1, 2}.
+    sim.isolate_node(0u8)
+
+    // Propose an uncommitted write on isolated node 0 (must NOT commit!).
+    let iso_k: [u64; 1] = [777u64]
+    let _ = sim.propose_on(0u8, std.bytes.of_str("stale-split-brain"), iso_k, 999u64)
+
+    // Advance time until {1, 2} elect a new primary and old primary 0's lease expires.
+    sim.run_steps(60u64, 15u64)
+
+    // Isolated node 0 MUST NOT have committed op 11 and MUST NOT hold an active read lease!
+    assert sim.replicas[0u64].commit_op == 10u64
+    assert !(sim.replicas[0u64].check_read(999u64, sim.now_ms) is .Allowed)
+
+    // Majority {1, 2} MUST have elected a new primary in view >= 1 and commit new writes!
+    let new_p: u8 = if sim.replicas[1u64].is_primary() {
+        1u8
+    } else if sim.replicas[2u64].is_primary() {
+        2u8
+    } else {
+        255u8
+    }
+    assert new_p == 1u8 || new_p == 2u8
+    assert sim.replicas[new_p.to_u64()].view >= 1u64
+
+    for i in 11u64..=20u64 {
+        let kh: [u64; 1] = [i]
+        let _ = sim.propose_on(new_p, std.bytes.of_str("v1:$i"), kh, i)
+        sim.run_steps(5u64, 10u64)
+    }
+    sim.run_steps(20u64, 10u64)
+    assert sim.replicas[new_p.to_u64()].commit_op == 20u64
+
+    // Heal partition: old primary 0 must discard its uncommitted split-brain op 11 and converge to 20!
+    sim.faults = FaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 1u64, max_delay_ms: 3u64 }
+    sim.heal_all_links()
+    sim.run_steps(80u64, 15u64)
+
+    assert sim.verify_invariants()
+    assert sim.lease_overlap_violations == 0u64
+    assert sim.replicas[0u64].commit_op == 20u64
+    assert sim.replicas[1u64].commit_op == 20u64
+    assert sim.replicas[2u64].commit_op == 20u64
+}
+
+test "vopr_rf3_asymmetric_partial_partition_omnipaxos_liveness" (seed: u64) {
+    // Classic asymmetric partition where Raft livelocks: 0 <-> 1 and 1 <-> 2 work, 0 <-> 2 is cut!
+    let faults = FaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 1u64, max_delay_ms: 4u64 }
+    let sim = SimCluster.new(seed + 300u64, 0u16, 3u8, CommitMode.QuorumRam, faults)
+    sim.run_steps(15u64, 10u64)
+
+    // Cut 0 <-> 2 and crash node 0 briefly so view change must pick a quorum-connected primary (bridge 1!).
+    sim.set_bidir_link(0u8, 2u8, false)
+    sim.set_crashed(0u8, true)
+    sim.run_steps(45u64, 15u64)
+
+    // Bridge node 1 MUST become primary and commit writes with {1, 2}.
+    assert sim.replicas[1u64].is_primary()
+    for i in 1u64..=12u64 {
+        let kh: [u64; 1] = [i]
+        assert sim.propose_on(1u8, std.bytes.of_str("asym:$i"), kh, i) is .Ok(_)
+        sim.run_steps(4u64, 5u64)
+    }
+    // Allow final Commit heartbeat (50ms) to propagate op 12 to backup 2.
+    sim.run_steps(15u64, 10u64)
+    assert sim.replicas[1u64].commit_op == 12u64
+    assert sim.replicas[2u64].commit_op == 12u64
+
+    // Restart node 0 while 0 <-> 2 REMAINS cut (0 only talks to bridge 1!):
+    // node 0 must catch up cleanly through bridge 1 and cluster stays live with zero livelock!
+    sim.set_crashed(0u8, false)
+    sim.run_steps(60u64, 15u64)
+    for i in 13u64..=20u64 {
+        let kh: [u64; 1] = [i]
+        assert sim.propose_on(1u8, std.bytes.of_str("asym:$i"), kh, i) is .Ok(_)
+        sim.run_steps(4u64, 5u64)
+    }
+    sim.run_steps(40u64, 10u64)
+
+    assert sim.verify_invariants()
+    assert sim.replicas[1u64].is_primary()
+    assert sim.replicas[0u64].commit_op == 20u64
+    assert sim.replicas[1u64].commit_op == 20u64
+    assert sim.replicas[2u64].commit_op == 20u64
+}
+
+test "vopr_rf3_par_committed_bitrot_heals_from_peers" (seed: u64) {
+    let faults = FaultConfig { drop_pct: 5u64, dup_pct: 5u64, min_delay_ms: 1u64, max_delay_ms: 4u64 }
+    let sim = SimCluster.new(seed + 400u64, 0u16, 3u8, CommitMode.QuorumRam, faults)
+    sim.run_steps(15u64, 10u64)
+
+    for i in 1u64..=15u64 {
+        let kh: [u64; 1] = [i]
+        let _ = sim.propose_on(0u8, std.bytes.of_str("par:$i"), kh, i)
+        sim.run_steps(4u64, 5u64)
+    }
+    sim.run_steps(20u64, 10u64)
+    assert sim.replicas[2u64].commit_op == 15u64
+
+    // Inject silent disk bitrot on committed slot #7 on replica 2.
+    sim.inject_bitrot(2u8, 7u64)
+    assert sim.replicas[2u64].status is .Recovering
+    assert sim.replicas[2u64].corrupt_op == 7u64
+    assert sim.replicas[2u64].ring.is_corrupted(7u64)
+
+    // Advance simulation: replica 2 heals slot #7 from healthy peers WITHOUT truncating ops 8..15!
+    sim.run_steps(40u64, 10u64)
+    assert sim.replicas[2u64].status is .Normal
+    assert sim.replicas[2u64].corrupt_op == 0u64
+    assert !sim.replicas[2u64].ring.is_corrupted(7u64)
+    assert sim.repair_count[2u64] >= 1u64
+
+    // Keep writing ops 16..25 and verify full cluster convergence.
+    for i in 16u64..=25u64 {
+        let kh: [u64; 1] = [i]
+        let _ = sim.propose_on(0u8, std.bytes.of_str("par:$i"), kh, i)
+        sim.run_steps(4u64, 5u64)
+    }
+    sim.faults = FaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 1u64, max_delay_ms: 3u64 }
+    sim.run_steps(50u64, 10u64)
+
+    assert sim.verify_invariants()
+    assert sim.replicas[0u64].commit_op == 25u64
+    assert sim.replicas[1u64].commit_op == 25u64
+    assert sim.replicas[2u64].commit_op == 25u64
+}
+
+test "vopr_rf5_double_node_failure_and_recovery" (seed: u64) {
+    let faults = FaultConfig { drop_pct: 10u64, dup_pct: 10u64, min_delay_ms: 1u64, max_delay_ms: 8u64 }
+    let sim = SimCluster.new(seed + 500u64, 0u16, 5u8, CommitMode.QuorumRam, faults)
+    sim.run_steps(15u64, 10u64)
+
+    for i in 1u64..=10u64 {
+        let kh: [u64; 1] = [i]
+        let _ = sim.propose_on(0u8, std.bytes.of_str("rf5:$i"), kh, i)
+        sim.run_steps(4u64, 5u64)
+    }
+    sim.run_steps(20u64, 10u64)
+    assert sim.replicas[0u64].commit_op == 10u64
+
+    // Kill TWO nodes (primary 0 + node 1) -> remaining 3 nodes {2, 3, 4} still form quorum (3 of 5)!
+    sim.set_crashed(0u8, true)
+    sim.set_crashed(1u8, true)
+    sim.run_steps(90u64, 15u64)
+
+    let .Some(new_p) = sim.find_primary() else {
+        assert false
+        return
+    }
+    assert new_p >= 2u8
+
+    for i in 11u64..=20u64 {
+        let kh: [u64; 1] = [i]
+        let _ = sim.propose_on(new_p, std.bytes.of_str("rf5:$i"), kh, i)
+        sim.run_steps(6u64, 8u64)
+    }
+    sim.run_steps(30u64, 10u64)
+    assert sim.replicas[new_p.to_u64()].commit_op == 20u64
+
+    // Bring crashed nodes 0 and 1 back online and verify all 5 nodes converge!
+    sim.faults = FaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 1u64, max_delay_ms: 3u64 }
+    sim.set_crashed(0u8, false)
+    sim.set_crashed(1u8, false)
+    sim.run_steps(90u64, 15u64)
+
+    assert sim.verify_invariants()
+    for r in 0u64..5u64 {
+        assert sim.replicas[r].commit_op == 20u64
+    }
+}
+
+test "multi_vsr_six_groups_spread_leaders_and_route_keys" {
+    // 3 nodes hosting 6 independent VSR+ groups decoupled from 16 execution cores.
+    let nodes: Vec<MultiVsr> = [
+        MultiVsr.new(0u8, 3u8, 6u16, 16u16, CommitMode.QuorumRam),
+        MultiVsr.new(1u8, 3u8, 6u16, 16u16, CommitMode.QuorumRam),
+        MultiVsr.new(2u8, 3u8, 6u16, 16u16, CommitMode.QuorumRam),
+    ]
+
+    // Each node leads exactly 2 of the 6 groups at view 0 (no single cluster-wide leader!).
+    for n in 0u64..3u64 {
+        let led: u64 = 0u64
+        for g in 0u64..6u64 {
+            if nodes[n].groups[g].is_primary() {
+                led += 1u64
+            }
+        }
+        assert led == 2u64
+    }
+
+    // Propose keys routed through the single ClusterRouter onto their owning group primary,
+    // deliver messages across the 3 MultiVsr nodes, and confirm all writes commit!
+    let keys: Vec<str> = [
+        "{tenantA}:k1",
+        "{tenantA}:k2",
+        "{tenantB}:k1",
+        "{tenantC}:k1",
+        "{tenantD}:k1",
+        "{tenantE}:k1",
+        "plain_key_alpha",
+        "plain_key_beta",
+        "plain_key_gamma",
+    ]
+    let total_proposed: u64 = 0u64
+    let now_ms: u64 = 100u64
+    for i in 0u64..keys.len() {
+        let kb = std.bytes.of_str(keys[i])
+        let gid = nodes[0u64].router.group_for_key(kb.view_of())
+        let owner = nodes[0u64].router.preferred_primary(gid)
+        let effs: Vec<Effect> = []
+        let res = try nodes[owner.to_u64()].propose_key(
+            kb.view_of(),
+            std.bytes.of_str("SET ${keys[i]} ok"),
+            i + 1u64,
+            now_ms,
+            mut effs,
+        )
+        assert res is .Ok(_)
+        total_proposed += 1u64
+
+        // Deliver Prepare -> PrepareOk round-trip across the 3 nodes.
+        let replies: Vec<(u8, Effect)> = []
+        for e in move effs {
+            if e is Effect.Send { to, msg } {
+                let reffs: Vec<Effect> = []
+                nodes[to.to_u64()].on_message(move msg, now_ms + 2u64, mut reffs)
+                for re in move reffs {
+                    replies.push((to, move re))
+                }
+            }
+        }
+        for (_, re) in move replies {
+            if re is Effect.Send { to, msg } {
+                let final_effs: Vec<Effect> = []
+                nodes[to.to_u64()].on_message(move msg, now_ms + 4u64, mut final_effs)
+            }
+        }
+        now_ms += 10u64
+    }
+
+    // Sum of committed ops across the 6 groups' primaries equals `total_proposed`.
+    let sum_committed: u64 = 0u64
+    for g in 0u64..6u64 {
+        let owner = nodes[0u64].router.preferred_primary(g.to_u16()).to_u64()
+        sum_committed += nodes[owner].groups[g].commit_op
+    }
+    assert sum_committed == total_proposed
+}
+
+test "vopr_rf3_chaos_monkey_mid_write_kills_partitions_and_bitrot" (seed: u64) {
+    let faults = FaultConfig {
+        drop_pct: 12u64,
+        dup_pct: 12u64,
+        min_delay_ms: 1u64,
+        max_delay_ms: 12u64,
+    }
+    let sim = SimCluster.new(seed + 900u64, 0u16, 3u8, CommitMode.QuorumRam, faults)
+    sim.run_steps(20u64, 10u64)
+
+    let rng = SimRng.new(seed ^ 0x55aa_55aa_1234_5678u64)
+    let req_id: u64 = 1u64
+    let committed_before_chaos: u64 = 0u64
+
+    // Phase 1: Establish initial committed history.
+    for _ in 0u64..12u64 {
+        if sim.find_primary() is .Some(p) {
+            let kh: [u64; 1] = [req_id * 37u64]
+            let _ = sim.propose_on(p, std.bytes.of_str("init:$req_id"), kh, req_id)
+            req_id += 1u64
+        }
+        sim.run_steps(4u64, 6u64)
+    }
+    sim.run_steps(15u64, 10u64)
+    if sim.find_primary() is .Some(p) {
+        committed_before_chaos = sim.replicas[p.to_u64()].commit_op
+    }
+    assert committed_before_chaos >= 5u64
+
+    // Phase 2: 4 chaos rounds alternating mid-write primary kills, asymmetric links, and PAR bitrot.
+    for round in 0u64..4u64 {
+        // Blast a pipelined burst before injecting a fault.
+        for _ in 0u64..8u64 {
+            if sim.find_primary() is .Some(p) {
+                let kh: [u64; 1] = [req_id * 71u64]
+                let _ = sim.propose_on(p, std.bytes.of_str("chaos:$round:$req_id"), kh, req_id)
+                req_id += 1u64
+            }
+            sim.step(3u64)
+        }
+
+        let mode = rng.range(3u64)
+        if mode == 0u64 {
+            // Kill current primary mid-flight; let remaining 2 nodes elect and keep committing.
+            if sim.find_primary() is .Some(victim) {
+                sim.set_crashed(victim, true)
+                sim.run_steps(45u64, 15u64)
+                if sim.find_primary() is .Some(np) {
+                    for _ in 0u64..4u64 {
+                        let kh: [u64; 1] = [req_id * 19u64]
+                        let _ = sim.propose_on(np, std.bytes.of_str("postkill:$req_id"), kh, req_id)
+                        req_id += 1u64
+                        sim.run_steps(4u64, 8u64)
+                    }
+                }
+                sim.set_crashed(victim, false)
+            }
+        } else if mode == 1u64 {
+            // Asymmetric link cut between two random distinct nodes.
+            let a = rng.range(3u64).to_u8()
+            let b = ((a.to_u64() + 1u64) % 3u64).to_u8()
+            sim.set_bidir_link(a, b, false)
+            sim.run_steps(35u64, 15u64)
+            sim.heal_all_links()
+        } else {
+            // Inject PAR bitrot on a random replica's committed slot.
+            let target = rng.range(3u64).to_u8()
+            let c = sim.replicas[target.to_u64()].commit_op
+            if c >= 2u64 {
+                let bad_op = 1u64 + rng.range(c)
+                sim.inject_bitrot(target, bad_op)
+                sim.run_steps(35u64, 10u64)
+            }
+        }
+
+        // Verify zero safety/lease violations after EVERY chaos round.
+        assert sim.verify_invariants()
+    }
+
+    // Phase 3: Heal network, settle all repairs and catchup, confirm exact convergence!
+    sim.heal_all_links()
+    for i in 0u8..3u8 {
+        sim.set_crashed(i, false)
+    }
+    sim.faults = FaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 1u64, max_delay_ms: 3u64 }
+    sim.run_steps(100u64, 15u64)
+
+    // Propose a final sentinel write so we prove the cluster is still live after all chaos!
+    let .Some(final_p) = sim.find_primary() else {
+        assert false
+        return
+    }
+    let sk: [u64; 1] = [0xbeefu64]
+    assert sim.propose_on(final_p, std.bytes.of_str("sentinel"), sk, req_id) is .Ok(_)
+    sim.run_steps(40u64, 10u64)
+
+    assert sim.verify_invariants()
+    assert sim.lease_overlap_violations == 0u64
+    let final_c = sim.replicas[final_p.to_u64()].commit_op
+    assert final_c > committed_before_chaos
+    assert sim.replicas[0u64].commit_op == final_c
+    assert sim.replicas[1u64].commit_op == final_c
+    assert sim.replicas[2u64].commit_op == final_c
+}

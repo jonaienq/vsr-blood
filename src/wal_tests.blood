@@ -1,0 +1,141 @@
+namespace aorta_vsr
+
+priv fn make_chained_entries(group_id: u16, count: u64) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)
+    let parent: u64 = 0u64
+    for i in 1u64..=count {
+        let p = std.bytes.of_str("set k$i val$i")
+        let ck = compute_entry_checksum(group_id, i, 0u64, parent, 1000u64 + i, i, p.view_of())
+        out.push(LogEntry {
+            op: i,
+            view: 0u64,
+            parent_checksum: parent,
+            checksum: ck,
+            leader_ts_ms: 1000u64 + i,
+            client_req_id: i,
+            payload: move p,
+        })
+        parent = ck
+    }
+    out
+}
+
+test "wal_append_batch_torn_tail_and_par_bitrot_repair" {
+    provide { std.sys.MemFs } {
+        let entries = make_chained_entries(3u16, 5u64)
+        let clean_end: u64 = 0u64
+        {
+            let w = Wal.open("g3.wal", 3u16)?
+            defer Wal.close_quiet(move w)
+            let _ = w.append_batch(entries.view_of())?
+            w.sync()?
+            clean_end = w.write_offset
+        }
+
+        // Append 29 garbage bytes simulating a torn tail after power loss.
+        {
+            let raw_fd = std.sys.Fs.open("g3.wal", std.sys.OpenHow.ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move raw_fd)
+            let junk: Vec<u8> = []
+            for b in 0u8..29u8 {
+                junk.push(0xaau8 ^ b)
+            }
+            let _ = std.sys.Fs.write_at(raw_fd, clean_end, junk.view_of())?
+        }
+
+        // Recover truncates torn tail and returns all 5 valid frames.
+        let op3_off: u64 = 0u64
+        {
+            let w2 = Wal.open("g3.wal", 3u16)?
+            defer Wal.close_quiet(move w2)
+            let rec1 = w2.recover()?
+            assert rec1.entries.len() == 5u64
+            assert rec1.corrupted_ops.len() == 0u64
+            assert rec1.torn_tail_bytes == 29u64
+            assert rec1.valid_end_offset == clean_end
+            op3_off = rec1.offsets[2u64].offset
+        }
+
+        // Inject silent disk bitrot inside frame #3's payload (committed interior slot).
+        {
+            let rot_fd = std.sys.Fs.open("g3.wal", std.sys.OpenHow.ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move rot_fd)
+            let orig = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(rot_fd, op3_off + WAL_HEADER_BYTES, 1u64, mut orig)?
+            let flipped: [u8; 1] = [orig.view_of()[0u64] ^ 0xffu8]
+            let _ = std.sys.Fs.write_at(rot_fd, op3_off + WAL_HEADER_BYTES, flipped)?
+        }
+
+        // PAR recovery: does NOT truncate ops 4 & 5; reports op 3 corrupted!
+        {
+            let w3 = Wal.open("g3.wal", 3u16)?
+            defer Wal.close_quiet(move w3)
+            let rec2 = w3.recover()?
+            assert rec2.entries.len() == 4u64
+            assert rec2.corrupted_ops.len() == 1u64
+            assert rec2.corrupted_ops[0u64] == 3u64
+            assert rec2.torn_tail_bytes == 0u64
+
+            // Heal frame #3 in place from peer entry and re-verify!
+            w3.repair_at(op3_off, entries[2u64])?
+            let rec3 = w3.recover()?
+            assert rec3.entries.len() == 5u64
+            assert rec3.corrupted_ops.len() == 0u64
+            assert rec3.entries[2u64] == entries[2u64]
+        }
+    }
+}
+
+/// Crash-cut sweep target verifying `Wal.append_batch` + `Wal.sync` + `Wal.recover` recovers a
+/// valid, uncorrupted prefix at EVERY disk write cut under Blood's `std.sim.Disk`.
+priv layer WalCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let initial = make_chained_entries(0u16, 2u64)
+        {
+            let w = Wal.open("cut.wal", 0u16)?
+            defer Wal.close_quiet(move w)
+            let _ = w.append_batch(initial.view_of())?
+            w.sync()?
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("."))?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let all = make_chained_entries(0u16, 5u64)
+        let w = Wal.open("cut.wal", 0u16)?
+        defer Wal.close_quiet(move w)
+        let _ = w.append(all[2u64])?
+        let _ = w.append(all[3u64])?
+        let _ = w.append(all[4u64])?
+        w.sync()?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let expected = make_chained_entries(0u16, 5u64)
+        let w = Wal.open("cut.wal", 0u16)?
+        defer Wal.close_quiet(move w)
+        let rec = w.recover()?
+        // Must have zero interior corruption and at least the 2 synced setup entries.
+        if rec.corrupted_ops.len() != 0u64 {
+            return false
+        }
+        if rec.entries.len() < 2u64 || rec.entries.len() > 5u64 {
+            return false
+        }
+        for i in 0u64..rec.entries.len() {
+            if rec.entries[i] != expected[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "wal_sim_disk_cut_sweep_every_write_edge" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, WalCutTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.passed()
+        assert sweep.edges() > 0u64
+        assert sweep.checks() > 0u64
+    }
+}

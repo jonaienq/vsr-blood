@@ -1,0 +1,278 @@
+namespace aorta_vsr
+
+/// Wire protocol magic bytes `"AVSR"` in little-endian u32.
+pub const WIRE_MAGIC: u32 = 0x5253_5641u32
+
+/// Current binary wire format version.
+pub const WIRE_VERSION: u8 = 1u8
+
+/// Fixed wire frame header size in bytes.
+pub const WIRE_HEADER_BYTES: u64 = 12u64
+
+priv const TAG_PREPARE: u8 = 1u8
+priv const TAG_PREPARE_OK: u8 = 2u8
+priv const TAG_COMMIT: u8 = 3u8
+priv const TAG_HEARTBEAT_OK: u8 = 4u8
+priv const TAG_REQUEST_PREPARE: u8 = 5u8
+priv const TAG_START_VIEW_CHANGE: u8 = 6u8
+priv const TAG_DO_VIEW_CHANGE: u8 = 7u8
+priv const TAG_START_VIEW: u8 = 8u8
+
+/// Fail-closed binary wire codec errors.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion { version: u8 },
+    UnknownTag { tag: u8 },
+    FrameTooLarge { len: u64 },
+    TooManyEntries { count: u64 },
+    MalformedEntry,
+    TrailingBytes,
+}
+
+/// Encodes one `LogEntry` onto `out`.
+priv fn encode_entry(entry: LogEntry, mut out: std.bytes.Bytes) fails { WireError } {
+    let plen = entry.payload.len()
+    if plen > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge { len: plen }
+    }
+    out.push_u64_le(entry.op)
+    out.push_u64_le(entry.view)
+    out.push_u64_le(entry.parent_checksum)
+    out.push_u64_le(entry.checksum)
+    out.push_u64_le(entry.leader_ts_ms)
+    out.push_u64_le(entry.client_req_id)
+    out.push_u32_le(plen.to_u32())
+    out.push_bytes(entry.payload.view_of())
+}
+
+/// Decodes one `LogEntry` from `r` (validating bounds before allocation).
+priv fn decode_entry(mut r: std.bytes.Reader) -> LogEntry fails { WireError } {
+    let .Some(op) = r.u64_le() else { fail WireError.Truncated }
+    let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+    let .Some(parent_checksum) = r.u64_le() else { fail WireError.Truncated }
+    let .Some(checksum) = r.u64_le() else { fail WireError.Truncated }
+    let .Some(leader_ts_ms) = r.u64_le() else { fail WireError.Truncated }
+    let .Some(client_req_id) = r.u64_le() else { fail WireError.Truncated }
+    let .Some(plen_u32) = r.u32_le() else { fail WireError.Truncated }
+    let plen = plen_u32.to_u64()
+    if plen > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge { len: plen }
+    }
+    let .Some(slice) = r.take(plen) else { fail WireError.Truncated }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+    for i in 0u64..slice.len() {
+        payload.push(slice[i])
+    }
+    LogEntry {
+        op,
+        view,
+        parent_checksum,
+        checksum,
+        leader_ts_ms,
+        client_req_id,
+        payload,
+    }
+}
+
+/// Encodes a length-prefixed `Message` frame onto `out`.
+pub fn encode_message(msg: Message, mut out: std.bytes.Bytes) fails { WireError } {
+    let start = out.len()
+    let (tag, gid): (u8, u16) = match msg {
+        Message.Prepare { group_id, .. } => (TAG_PREPARE, group_id),
+        Message.PrepareOk { group_id, .. } => (TAG_PREPARE_OK, group_id),
+        Message.Commit { group_id, .. } => (TAG_COMMIT, group_id),
+        Message.HeartbeatOk { group_id, .. } => (TAG_HEARTBEAT_OK, group_id),
+        Message.RequestPrepare { group_id, .. } => (TAG_REQUEST_PREPARE, group_id),
+        Message.StartViewChange { group_id, .. } => (TAG_START_VIEW_CHANGE, group_id),
+        Message.DoViewChange { group_id, .. } => (TAG_DO_VIEW_CHANGE, group_id),
+        Message.StartView { group_id, .. } => (TAG_START_VIEW, group_id),
+    }
+
+    out.push_u32_le(WIRE_MAGIC)
+    out.push_byte(WIRE_VERSION)
+    out.push_byte(tag)
+    out.push_u16_le(gid)
+    let len_at = out.len()
+    out.push_u32_le(0u32)
+
+    let body_start = out.len()
+    match msg {
+        Message.Prepare { view, from, commit_op, entry, .. } => {
+            out.push_u64_le(view)
+            out.push_byte(from)
+            out.push_u64_le(commit_op)
+            encode_entry(entry, mut out)?
+        },
+        Message.PrepareOk { view, op, from, checksum, .. } => {
+            out.push_u64_le(view)
+            out.push_u64_le(op)
+            out.push_byte(from)
+            out.push_u64_le(checksum)
+        },
+        Message.Commit { view, commit_op, from, alive_mask, .. } => {
+            out.push_u64_le(view)
+            out.push_u64_le(commit_op)
+            out.push_byte(from)
+            out.push_u64_le(alive_mask)
+        },
+        Message.HeartbeatOk { view, commit_op, from, alive_mask, .. } => {
+            out.push_u64_le(view)
+            out.push_u64_le(commit_op)
+            out.push_byte(from)
+            out.push_u64_le(alive_mask)
+        },
+        Message.RequestPrepare { view, op, from, .. } => {
+            out.push_u64_le(view)
+            out.push_u64_le(op)
+            out.push_byte(from)
+        },
+        Message.StartViewChange { new_view, from, alive_mask, .. } => {
+            out.push_u64_le(new_view)
+            out.push_byte(from)
+            out.push_u64_le(alive_mask)
+        },
+        Message.DoViewChange { new_view, log_view, op, commit_op, from, entries, .. } => {
+            let cnt = entries.len()
+            if cnt > MAX_VIEW_CHANGE_TAIL {
+                out.truncate(start)
+                fail WireError.TooManyEntries { count: cnt }
+            }
+            out.push_u64_le(new_view)
+            out.push_u64_le(log_view)
+            out.push_u64_le(op)
+            out.push_u64_le(commit_op)
+            out.push_byte(from)
+            out.push_u32_le(cnt.to_u32())
+            for i in 0u64..cnt {
+                encode_entry(entries[i], mut out)?
+            }
+        },
+        Message.StartView { new_view, op, commit_op, from, entries, .. } => {
+            let cnt = entries.len()
+            if cnt > MAX_VIEW_CHANGE_TAIL {
+                out.truncate(start)
+                fail WireError.TooManyEntries { count: cnt }
+            }
+            out.push_u64_le(new_view)
+            out.push_u64_le(op)
+            out.push_u64_le(commit_op)
+            out.push_byte(from)
+            out.push_u32_le(cnt.to_u32())
+            for i in 0u64..cnt {
+                encode_entry(entries[i], mut out)?
+            }
+        },
+    }
+
+    let body_len = out.len() - body_start
+    if body_len > MAX_FRAME_BYTES {
+        out.truncate(start)
+        fail WireError.FrameTooLarge { len: body_len }
+    }
+    out.put_u32_le(len_at, body_len.to_u32())
+}
+
+/// Decodes one frame from the front of `buf`, returning `(message, bytes_consumed)`.
+/// Fails closed on bad magic, unknown version, unknown tag, oversize frame, or trailing garbage.
+pub fn decode_message(buf: [u8]) -> (Message, u64) fails { WireError } {
+    if buf.len() < WIRE_HEADER_BYTES {
+        fail WireError.Truncated
+    }
+    let hr = std.bytes.Reader.new(buf)
+    let .Some(magic) = hr.u32_le() else { fail WireError.Truncated }
+    if magic != WIRE_MAGIC {
+        fail WireError.BadMagic
+    }
+    let .Some(version) = hr.u8() else { fail WireError.Truncated }
+    if version != WIRE_VERSION {
+        fail WireError.UnsupportedVersion { version }
+    }
+    let .Some(tag) = hr.u8() else { fail WireError.Truncated }
+    let .Some(group_id) = hr.u16_le() else { fail WireError.Truncated }
+    let .Some(body_len_u32) = hr.u32_le() else { fail WireError.Truncated }
+    let body_len = body_len_u32.to_u64()
+    if body_len > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge { len: body_len }
+    }
+    let total = WIRE_HEADER_BYTES + body_len
+    if buf.len() < total {
+        fail WireError.Truncated
+    }
+
+    let r = std.bytes.Reader.new(buf[WIRE_HEADER_BYTES..total])
+    let msg: Message = if tag == TAG_PREPARE {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
+        let entry = decode_entry(mut r)?
+        Message.Prepare { group_id, view, from, commit_op, entry }
+    } else if tag == TAG_PREPARE_OK {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(checksum) = r.u64_le() else { fail WireError.Truncated }
+        Message.PrepareOk { group_id, view, op, from, checksum }
+    } else if tag == TAG_COMMIT {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(alive_mask) = r.u64_le() else { fail WireError.Truncated }
+        Message.Commit { group_id, view, commit_op, from, alive_mask }
+    } else if tag == TAG_HEARTBEAT_OK {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(alive_mask) = r.u64_le() else { fail WireError.Truncated }
+        Message.HeartbeatOk { group_id, view, commit_op, from, alive_mask }
+    } else if tag == TAG_REQUEST_PREPARE {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        Message.RequestPrepare { group_id, view, op, from }
+    } else if tag == TAG_START_VIEW_CHANGE {
+        let .Some(new_view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(alive_mask) = r.u64_le() else { fail WireError.Truncated }
+        Message.StartViewChange { group_id, new_view, from, alive_mask }
+    } else if tag == TAG_DO_VIEW_CHANGE {
+        let .Some(new_view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(log_view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(cnt_u32) = r.u32_le() else { fail WireError.Truncated }
+        let cnt = cnt_u32.to_u64()
+        if cnt > MAX_VIEW_CHANGE_TAIL {
+            fail WireError.TooManyEntries { count: cnt }
+        }
+        let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(cnt)
+        for _ in 0u64..cnt {
+            entries.push(decode_entry(mut r)?)
+        }
+        Message.DoViewChange { group_id, new_view, log_view, op, commit_op, from, entries }
+    } else if tag == TAG_START_VIEW {
+        let .Some(new_view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(cnt_u32) = r.u32_le() else { fail WireError.Truncated }
+        let cnt = cnt_u32.to_u64()
+        if cnt > MAX_VIEW_CHANGE_TAIL {
+            fail WireError.TooManyEntries { count: cnt }
+        }
+        let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(cnt)
+        for _ in 0u64..cnt {
+            entries.push(decode_entry(mut r)?)
+        }
+        Message.StartView { group_id, new_view, op, commit_op, from, entries }
+    } else {
+        fail WireError.UnknownTag { tag }
+    }
+
+    if r.remaining() != 0u64 {
+        fail WireError.TrailingBytes
+    }
+    (move msg, total)
+}

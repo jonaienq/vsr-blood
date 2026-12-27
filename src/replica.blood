@@ -1,0 +1,1369 @@
+namespace aorta_vsr
+
+/// Pure, deterministic, zero-I/O Multi-VSR+ replica state machine for one consensus group.
+///
+/// Combines:
+/// - TigerBeetle-style VSR (bounded ring buffer, deterministic views, out-of-order Prepare
+///   buffering + NACK repair, hash-chained checksums),
+/// - Omni-Paxos quorum-connected view selection (survives asymmetric/partial partitions),
+/// - PAR/CTRL storage-fault healing (corrupted committed slots repair from healthy peers),
+/// - Dirty Key Tracker + monotonic leader leases (0-RTT linearizable primary reads for clean keys).
+pub struct Replica {
+    pub config: Config
+    pub status: ReplicaStatus
+    pub view: u64
+    pub log_view: u64
+    pub op: u64
+    pub max_buffered_op: u64
+    pub commit_op: u64
+    pub last_prepared_checksum: u64
+    pub last_committed_checksum: u64
+    pub ring: PrepareRing
+    pub dkt: DirtyKeyTracker
+
+    // Liveness, heartbeats, and Omni-Paxos connectivity tracking
+    priv last_primary_contact_ms: u64
+    priv last_heartbeat_sent_ms: u64
+    priv peer_last_seen_ms: Vec<u64>
+    priv peer_reported_alive: Vec<u64>
+
+    // Leader lease state (linearizable 0-RTT primary reads)
+    priv peer_lease_ack_ms: Vec<u64>
+    priv lease_not_before_ms: u64
+    priv lease_valid_until_ms: u64
+
+    // Bounded view-change state
+    priv voted_view: u64
+    priv svc_votes_mask: u64
+    priv dvc_received_mask: u64
+    priv dvc_sent_for_view: u64
+    priv dvc_best_log_view: u64
+    priv dvc_best_op: u64
+    priv dvc_best_commit_op: u64
+    priv dvc_best_entries: Vec<LogEntry>
+    priv last_vc_attempt_ms: u64
+
+    // PAR storage-fault repair state (`0` = healthy)
+    pub corrupt_op: u64
+}
+
+/// Creates a fresh `Replica` initialized at view 0.
+pub fn Replica.new(config: Config) -> Replica {
+    let n = if config.cluster_size == 0u8 {
+        1u8
+    } else if config.cluster_size > MAX_CLUSTER_SIZE {
+        MAX_CLUSTER_SIZE
+    } else {
+        config.cluster_size
+    }
+    let eff_timeout = if config.election_timeout_ms <= config.lease_ms {
+        config.lease_ms + 50u64
+    } else {
+        config.election_timeout_ms
+    }
+    let cfg = Config {
+        cluster_size: n,
+        election_timeout_ms: eff_timeout,
+        ..config
+    }
+    let nu = n.to_u64()
+    let seen: Vec<u64> = Vec.with_capacity<u64>(nu)
+    let reported: Vec<u64> = Vec.with_capacity<u64>(nu)
+    let lease_acks: Vec<u64> = Vec.with_capacity<u64>(nu)
+    for _ in 0u64..nu {
+        seen.push(0u64)
+        reported.push(0u64)
+        lease_acks.push(0u64)
+    }
+    let init_lease_until = if n == 1u8 { std.u64.MAX } else { 0u64 }
+    Replica {
+        config: cfg,
+        status: ReplicaStatus.Normal,
+        view: 0u64,
+        log_view: 0u64,
+        op: 0u64,
+        max_buffered_op: 0u64,
+        commit_op: 0u64,
+        last_prepared_checksum: 0u64,
+        last_committed_checksum: 0u64,
+        ring: PrepareRing.new(cfg.ring_cap),
+        dkt: DirtyKeyTracker.new(cfg.dkt_cap),
+        last_primary_contact_ms: 0u64,
+        last_heartbeat_sent_ms: 0u64,
+        peer_last_seen_ms: seen,
+        peer_reported_alive: reported,
+        peer_lease_ack_ms: lease_acks,
+        lease_not_before_ms: 0u64,
+        lease_valid_until_ms: init_lease_until,
+        voted_view: 0u64,
+        svc_votes_mask: 0u64,
+        dvc_received_mask: 0u64,
+        dvc_sent_for_view: 0u64,
+        dvc_best_log_view: 0u64,
+        dvc_best_op: 0u64,
+        dvc_best_commit_op: 0u64,
+        dvc_best_entries: [],
+        last_vc_attempt_ms: 0u64,
+        corrupt_op: 0u64,
+    }
+}
+
+/// Returns the current primary replica ID for `r.view`.
+pub fn Replica.primary(r: Replica) -> u8 {
+    primary_for_view(r.config.group_id, r.view, r.config.cluster_size)
+}
+
+/// Returns `true` if this replica is the active primary in `ReplicaStatus.Normal`.
+pub fn Replica.is_primary(r: Replica) -> bool {
+    (r.status is .Normal) && r.primary() == r.config.replica_id
+}
+
+/// Returns the quorum size required for this group.
+pub fn Replica.quorum(r: Replica) -> u64 {
+    quorum_size(r.config.cluster_size)
+}
+
+/// Computes the bitmask of peers heard from within the election timeout window (plus self).
+@overflow(wrap)
+pub fn Replica.alive_mask(r: Replica, now_ms: u64) -> u64 {
+    let mask = replica_bit(r.config.replica_id)
+    let n = r.config.cluster_size.to_u64()
+    for i in 0u64..n {
+        if i != r.config.replica_id.to_u64() {
+            let last = r.peer_last_seen_ms[i]
+            if last > 0u64 && now_ms >= last && (now_ms - last) <= r.config.election_timeout_ms {
+                mask = mask | replica_bit(i.to_u8())
+            }
+        }
+    }
+    mask
+}
+
+/// Recomputes `lease_valid_until_ms` from the `quorum`-th freshest peer ack timestamp.
+priv fn recompute_leader_lease(mut r: Replica, now_ms: u64) {
+    if !r.is_primary() {
+        r.lease_valid_until_ms = 0u64
+        return
+    }
+    if r.config.cluster_size <= 1u8 {
+        r.lease_valid_until_ms = std.u64.MAX
+        return
+    }
+    let n = r.config.cluster_size.to_u64()
+    let q = r.quorum()
+    // Collect peer ack timestamps + self=now_ms, find the q-th largest without allocation-heavy sorting.
+    let stamps: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if i == r.config.replica_id.to_u64() {
+            stamps.push(now_ms)
+        } else {
+            stamps.push(r.peer_lease_ack_ms[i])
+        }
+    }
+    stamps.sort()
+    // Descending q-th element is at index `n - q`.
+    let kth = stamps[n - q]
+    if kth == 0u64 {
+        r.lease_valid_until_ms = 0u64
+    } else {
+        r.lease_valid_until_ms = kth + r.config.lease_ms
+    }
+}
+
+/// Checks whether a linearizable read for `key_hash` can be served locally in 0 RTT.
+pub fn Replica.check_read(r: Replica, key_hash: u64, now_ms: u64) -> ReadGate {
+    if !r.is_primary() {
+        return ReadGate.NotPrimary { primary_hint: r.primary() }
+    }
+    if r.config.cluster_size > 1u8 {
+        if now_ms < r.lease_not_before_ms || now_ms >= r.lease_valid_until_ms {
+            return ReadGate.LeaseExpired
+        }
+    }
+    let dirty = r.dkt.dirty_op(key_hash, r.commit_op)
+    if dirty > 0u64 {
+        ReadGate.FenceOnOp { op: dirty }
+    } else {
+        ReadGate.Allowed
+    }
+}
+
+/// Proposes a new client write batch touching `key_hashes` on the primary.
+/// Emits `Persist`, `Send(Prepare)`, and (for RF=1 `QuorumRam`) immediate `Commit`.
+pub fn Replica.propose(
+    mut r: Replica,
+    move payload: Vec<u8>,
+    key_hashes: [u64],
+    client_req_id: u64,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> u64 fails { ProposeError } {
+    if !(r.status is .Normal) {
+        fail ProposeError.NotNormal
+    }
+    let cur_primary = r.primary()
+    if cur_primary != r.config.replica_id {
+        fail ProposeError.NotPrimary { primary_hint: cur_primary }
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        fail ProposeError.PayloadTooLarge
+    }
+    let next_op = r.op + 1u64
+    if !r.ring.can_accept(next_op, r.commit_op) {
+        fail ProposeError.RingFull
+    }
+    if !r.dkt.can_mark(key_hashes.len()) {
+        fail ProposeError.DirtyTableFull
+    }
+
+    let parent_ck = r.last_prepared_checksum
+    let ck = compute_entry_checksum(
+        r.config.group_id,
+        next_op,
+        r.view,
+        parent_ck,
+        now_ms,
+        client_req_id,
+        payload.view_of(),
+    )
+    let entry = LogEntry {
+        op: next_op,
+        view: r.view,
+        parent_checksum: parent_ck,
+        checksum: ck,
+        leader_ts_ms: now_ms,
+        client_req_id,
+        payload: move payload,
+    }
+
+    // Track dirty keys before advancing op so concurrent reads fence on `next_op`.
+    for i in 0u64..key_hashes.len() {
+        let _ = r.dkt.mark_dirty(key_hashes[i], next_op)
+    }
+
+    let self_ack = if r.config.commit_mode is .QuorumRam {
+        replica_bit(r.config.replica_id)
+    } else {
+        0u64
+    }
+
+    // Emit local WAL persistence effect.
+    effects.push(Effect.Persist { entry: entry.clone() })
+
+    // Replicate to all peers (skipped entirely for RF=1 single-node!).
+    let n = r.config.cluster_size
+    if n > 1u8 {
+        for peer in 0u8..n {
+            if peer != r.config.replica_id {
+                effects.push(Effect.Send {
+                    to: peer,
+                    msg: Message.Prepare {
+                        group_id: r.config.group_id,
+                        view: r.view,
+                        from: r.config.replica_id,
+                        commit_op: r.commit_op,
+                        entry: entry.clone(),
+                    },
+                })
+            }
+        }
+    }
+
+    r.ring.put_prepared(move entry, self_ack, false)
+    r.op = next_op
+    if next_op > r.max_buffered_op {
+        r.max_buffered_op = next_op
+    }
+    r.log_view = r.view
+    r.last_prepared_checksum = ck
+    r.last_heartbeat_sent_ms = now_ms
+
+    // RF=1 QuorumRam fast path: commit immediately in 0 RTT!
+    if n <= 1u8 && (r.config.commit_mode is .QuorumRam) {
+        advance_primary_commits(mut r, mut effects)
+    }
+    next_op
+}
+
+/// Advances contiguous committed ops on the primary whenever `popcount(ack_mask) >= quorum`.
+priv fn advance_primary_commits(mut r: Replica, mut effects: Vec<Effect>) {
+    let q = r.quorum()
+    while r.commit_op < r.op {
+        let next_c = r.commit_op + 1u64
+        if r.ring.is_corrupted(next_c) {
+            return
+        }
+        let ack_count: u64 = match r.ring.get_view(next_c) {
+            .Some(slot) => {
+                if slot.state is .Prepared {
+                    std.u64.popcount(slot.prepare_ok_mask)
+                } else {
+                    0u64
+                }
+            },
+            .None => 0u64,
+        }
+        if ack_count < q {
+            return
+        }
+        let _ = r.ring.mark_committed(next_c)
+        if r.ring.clone_entry(next_c) is .Some(committed) {
+            r.last_committed_checksum = committed.checksum
+            r.commit_op = next_c
+            r.dkt.release_committed(r.commit_op)
+            effects.push(Effect.Commit { entry: move committed })
+        } else {
+            return
+        }
+    }
+}
+
+/// Advances contiguous committed ops on a backup up to `target_commit_op`.
+priv fn advance_backup_commits(mut r: Replica, target_commit_op: u64, mut effects: Vec<Effect>) {
+    let limit = if target_commit_op < r.op { target_commit_op } else { r.op }
+    while r.commit_op < limit {
+        let next_c = r.commit_op + 1u64
+        if r.ring.is_corrupted(next_c) {
+            return
+        }
+        let ok = r.ring.mark_committed(next_c)
+        if !ok {
+            return
+        }
+        if r.ring.clone_entry(next_c) is .Some(committed) {
+            r.last_committed_checksum = committed.checksum
+            r.commit_op = next_c
+            r.dkt.release_committed(r.commit_op)
+            effects.push(Effect.Commit { entry: move committed })
+        } else {
+            return
+        }
+    }
+}
+
+/// Emits `PrepareOk` to `primary_id` for `op` if the slot is prepared and eligible under `commit_mode`.
+priv fn maybe_send_prepare_ok(r: Replica, op: u64, primary_id: u8, mut effects: Vec<Effect>) {
+    if primary_id == r.config.replica_id {
+        return
+    }
+    if r.ring.get_view(op) is .Some(slot) {
+        if !(slot.state is .Prepared) && !(slot.state is .Committed) {
+            return
+        }
+        if (r.config.commit_mode is .QuorumDurable) && !slot.durable_local {
+            return
+        }
+        effects.push(Effect.Send {
+            to: primary_id,
+            msg: Message.PrepareOk {
+                group_id: r.config.group_id,
+                view: r.view,
+                op: slot.op,
+                from: r.config.replica_id,
+                checksum: slot.checksum,
+            },
+        })
+    }
+}
+
+/// Advances `r.op` contiguously across any out-of-order buffered slots in `r.ring`, verifying
+/// hash-chain continuity and emitting `PrepareOk` for newly linked slots.
+priv fn drain_buffered_contiguous(mut r: Replica, primary_id: u8, mut effects: Vec<Effect>) {
+    while r.op < r.max_buffered_op {
+        let next_op = r.op + 1u64
+        let matches: bool = match r.ring.get_view(next_op) {
+            .Some(slot) => {
+                !(slot.state is .Empty)
+                    && !(slot.state is .Corrupted)
+                    && slot.parent_checksum == r.last_prepared_checksum
+            },
+            .None => false,
+        }
+        if !matches {
+            return
+        }
+        let ck: u64 = match r.ring.get_view(next_op) {
+            .Some(slot) => slot.checksum,
+            .None => return,
+        }
+        let slot_view: u64 = match r.ring.get_view(next_op) {
+            .Some(slot) => slot.view,
+            .None => return,
+        }
+        r.op = next_op
+        r.last_prepared_checksum = ck
+        if slot_view > r.log_view {
+            r.log_view = slot_view
+        }
+        maybe_send_prepare_ok(r, next_op, primary_id, mut effects)
+    }
+}
+
+/// Notifies the replica that local WAL persistence (`fdatasync`) completed for `op`.
+pub fn Replica.on_wal_written(
+    mut r: Replica,
+    op: u64,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    let _ = r.ring.mark_durable(op, r.config.replica_id)
+    if !(r.status is .Normal) {
+        return
+    }
+    if r.is_primary() {
+        advance_primary_commits(mut r, mut effects)
+        recompute_leader_lease(mut r, now_ms)
+    } else if op <= r.op && (r.config.commit_mode is .QuorumDurable) {
+        // Under QuorumDurable, send PrepareOk once contiguous prefix up to `op` is durable.
+        let p = r.primary()
+        maybe_send_prepare_ok(r, op, p, mut effects)
+    }
+}
+
+/// PAR/CTRL storage-fault entry point: marks `corrupt_op` corrupted WITHOUT truncating committed
+/// history, stops leading/serving stale leases, and requests peer repair.
+pub fn Replica.on_storage_corrupt(
+    mut r: Replica,
+    corrupt_op: u64,
+    mut effects: Vec<Effect>,
+) {
+    if corrupt_op == 0u64 {
+        return
+    }
+    r.ring.mark_corrupted(corrupt_op)
+    r.status = ReplicaStatus.Recovering
+    r.lease_valid_until_ms = 0u64
+    r.dkt.clear()
+    if r.corrupt_op == 0u64 || corrupt_op < r.corrupt_op {
+        r.corrupt_op = corrupt_op
+    }
+    // Ask every healthy peer for the authoritative entry for `corrupt_op`.
+    let n = r.config.cluster_size
+    for peer in 0u8..n {
+        if peer != r.config.replica_id {
+            effects.push(Effect.Send {
+                to: peer,
+                msg: Message.RequestPrepare {
+                    group_id: r.config.group_id,
+                    view: r.view,
+                    op: r.corrupt_op,
+                    from: r.config.replica_id,
+                },
+            })
+        }
+    }
+}
+
+/// Omni-Paxos-inspired quorum-connected view selection: starting at `min_view`, skips candidates
+/// known to be unreachable or lacking quorum connectivity among currently observed live peers.
+@overflow(wrap)
+priv fn select_quorum_connected_view(r: Replica, min_view: u64, now_ms: u64) -> u64 {
+    let n = r.config.cluster_size
+    if n <= 1u8 {
+        return min_view
+    }
+    let my_alive = r.alive_mask(now_ms)
+    let q = r.quorum()
+    let nu = n.to_u64()
+    for offset in 0u64..nu {
+        let cand_view = min_view + offset
+        let cand_primary = primary_for_view(r.config.group_id, cand_view, n)
+        let bit = replica_bit(cand_primary)
+        // Must be directly reachable by us (or self).
+        if (my_alive & bit) == 0u64 {
+            continue
+        }
+        // If we know the candidate's reported connectivity mask, require it to see a quorum.
+        let reported = r.peer_reported_alive[cand_primary.to_u64()]
+        let effective = if cand_primary == r.config.replica_id {
+            my_alive
+        } else if reported != 0u64 {
+            reported | bit
+        } else {
+            my_alive
+        }
+        if std.u64.popcount(effective) >= q {
+            return cand_view
+        }
+    }
+    min_view
+}
+
+/// Enters `ViewChange` for `target_view` and broadcasts `StartViewChange`.
+priv fn start_view_change(mut r: Replica, target_view: u64, now_ms: u64, mut effects: Vec<Effect>) {
+    if r.status is .Recovering {
+        return
+    }
+    if target_view <= r.view && (r.status is .ViewChange) {
+        return
+    }
+    r.status = ReplicaStatus.ViewChange
+    r.view = target_view
+    r.lease_valid_until_ms = 0u64
+    r.dkt.clear()
+    r.svc_votes_mask = replica_bit(r.config.replica_id)
+    r.dvc_received_mask = 0u64
+    r.dvc_sent_for_view = 0u64
+    r.dvc_best_log_view = 0u64
+    r.dvc_best_op = 0u64
+    r.dvc_best_commit_op = 0u64
+    r.dvc_best_entries.clear()
+    r.last_vc_attempt_ms = now_ms
+
+    let alive = r.alive_mask(now_ms)
+    let n = r.config.cluster_size
+    for peer in 0u8..n {
+        if peer != r.config.replica_id {
+            effects.push(Effect.Send {
+                to: peer,
+                msg: Message.StartViewChange {
+                    group_id: r.config.group_id,
+                    new_view: target_view,
+                    from: r.config.replica_id,
+                    alive_mask: alive,
+                },
+            })
+        }
+    }
+}
+
+/// Records a `DoViewChange` candidate on the new primary and transitions to `Normal` on quorum.
+priv fn absorb_do_view_change(
+    mut r: Replica,
+    from: u8,
+    log_view: u64,
+    op: u64,
+    commit_op: u64,
+    move entries: Vec<LogEntry>,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    let bit = replica_bit(from)
+    if (r.dvc_received_mask & bit) != 0u64 {
+        return
+    }
+    r.dvc_received_mask = r.dvc_received_mask | bit
+    if commit_op > r.dvc_best_commit_op {
+        r.dvc_best_commit_op = commit_op
+    }
+    let is_first = std.u64.popcount(r.dvc_received_mask) == 1u64
+    let is_better = is_first
+        || (log_view > r.dvc_best_log_view)
+        || (log_view == r.dvc_best_log_view && op > r.dvc_best_op)
+    if is_better {
+        r.dvc_best_log_view = log_view
+        r.dvc_best_op = op
+        r.dvc_best_entries = move entries
+    }
+
+    if std.u64.popcount(r.dvc_received_mask) < r.quorum() {
+        return
+    }
+
+    // Install winning log on the new primary.
+    let win_op = r.dvc_best_op
+    let win_commit = r.dvc_best_commit_op
+    let win_entries = std.mem.take(mut r.dvc_best_entries)
+
+    install_view_log(mut r, r.view, win_op, win_commit, win_entries, true, mut effects)
+
+    // Become active primary at `r.view`, guarding leader lease against previous primary overlap!
+    r.status = ReplicaStatus.Normal
+    if r.view > r.voted_view {
+        r.voted_view = r.view
+    }
+    r.last_primary_contact_ms = now_ms
+    r.last_heartbeat_sent_ms = now_ms
+    r.lease_not_before_ms = now_ms + r.config.lease_ms
+    r.lease_valid_until_ms = 0u64
+    for i in 0u64..r.config.cluster_size.to_u64() {
+        r.peer_lease_ack_ms[i] = 0u64
+    }
+
+    effects.push(Effect.LeaderChanged {
+        group_id: r.config.group_id,
+        view: r.view,
+        primary: r.config.replica_id,
+    })
+
+    // Broadcast StartView with the winning tail to every peer.
+    let tail = r.ring.collect_tail(1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+    let n = r.config.cluster_size
+    for peer in 0u8..n {
+        if peer != r.config.replica_id {
+            effects.push(Effect.Send {
+                to: peer,
+                msg: Message.StartView {
+                    group_id: r.config.group_id,
+                    new_view: r.view,
+                    op: r.op,
+                    commit_op: r.commit_op,
+                    from: r.config.replica_id,
+                    entries: tail.clone(),
+                },
+            })
+        }
+    }
+}
+
+/// Installs the canonical log from a `StartView` or winning `DoViewChange` quorum.
+priv fn install_view_log(
+    mut r: Replica,
+    new_view: u64,
+    win_op: u64,
+    win_commit: u64,
+    entries: Vec<LogEntry>,
+    as_primary: bool,
+    mut effects: Vec<Effect>,
+) {
+    // Discard any uncommitted suffix above `win_op` (never truncate committed entries!).
+    let safe_keep = if win_op > r.commit_op { win_op } else { r.commit_op }
+    r.ring.truncate_above(safe_keep)
+    if r.op > safe_keep {
+        r.op = safe_keep
+    }
+    if r.max_buffered_op > safe_keep {
+        r.max_buffered_op = safe_keep
+    }
+
+    // Install entries from the tail, overwriting conflicting uncommitted slots > commit_op.
+    let self_bit = if as_primary && (r.config.commit_mode is .QuorumRam) {
+        replica_bit(r.config.replica_id)
+    } else {
+        0u64
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        if !verify_entry_checksum(r.config.group_id, e) {
+            continue
+        }
+        let e_op = e.op
+        let already_committed: bool = match r.ring.get_view(e_op) {
+            .Some(slot) => slot.state is .Committed,
+            .None => false,
+        }
+        if already_committed {
+            continue
+        }
+        if r.ring.can_accept(e_op, r.commit_op) {
+            effects.push(Effect.Persist { entry: e.clone() })
+            r.ring.put_prepared(move e, self_bit, false)
+            if e_op > r.max_buffered_op {
+                r.max_buffered_op = e_op
+            }
+        }
+    }
+
+    // Recompute contiguous `r.op` and `last_prepared_checksum` from `r.commit_op`.
+    if r.commit_op == 0u64 {
+        r.op = 0u64
+        r.last_prepared_checksum = 0u64
+    } else {
+        r.op = r.commit_op
+        r.last_prepared_checksum = r.last_committed_checksum
+    }
+    while r.op < win_op {
+        let next_op = r.op + 1u64
+        let link_ok: bool = match r.ring.get_view(next_op) {
+            .Some(slot) => {
+                !(slot.state is .Empty)
+                    && !(slot.state is .Corrupted)
+                    && slot.parent_checksum == r.last_prepared_checksum
+            },
+            .None => false,
+        }
+        if !link_ok {
+            break
+        }
+        let next_ck: u64 = match r.ring.get_view(next_op) {
+            .Some(slot) => slot.checksum,
+            .None => break,
+        }
+        let next_view: u64 = match r.ring.get_view(next_op) {
+            .Some(slot) => slot.view,
+            .None => break,
+        }
+        r.op = next_op
+        r.last_prepared_checksum = next_ck
+        if next_view > r.log_view {
+            r.log_view = next_view
+        }
+    }
+
+    // Advance commits up to `min(win_commit, r.op)`.
+    advance_backup_commits(mut r, win_commit, mut effects)
+
+    // Re-stamp uncommitted entries > commit_op to `new_view` on primary? No — keep original
+    // entry view/checksum intact so hash-chain and WAL checksums stay immutable!
+    // Primary records `log_view = new_view` once it receives new proposals.
+    if r.op < win_op {
+        // Request any gap entries not included in the bounded tail.
+        let p = primary_for_view(r.config.group_id, new_view, r.config.cluster_size)
+        if p != r.config.replica_id {
+            let missing = r.op + 1u64
+            effects.push(Effect.Send {
+                to: p,
+                msg: Message.RequestPrepare {
+                    group_id: r.config.group_id,
+                    view: new_view,
+                    op: missing,
+                    from: r.config.replica_id,
+                },
+            })
+        }
+    }
+}
+
+/// Checks if a replica in `ViewChange` has gathered quorum `StartViewChange` votes and sends `DoViewChange`.
+priv fn maybe_send_do_view_change(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>) {
+    if !(r.status is .ViewChange) {
+        return
+    }
+    if r.dvc_sent_for_view == r.view {
+        return
+    }
+    if std.u64.popcount(r.svc_votes_mask) < r.quorum() {
+        return
+    }
+    r.dvc_sent_for_view = r.view
+    if r.view > r.voted_view {
+        r.voted_view = r.view
+    }
+    let target_primary = r.primary()
+    let tail = r.ring.collect_tail(1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+    if target_primary == r.config.replica_id {
+        absorb_do_view_change(
+            mut r,
+            r.config.replica_id,
+            r.log_view,
+            r.op,
+            r.commit_op,
+            move tail,
+            now_ms,
+            mut effects,
+        )
+    } else {
+        effects.push(Effect.Send {
+            to: target_primary,
+            msg: Message.DoViewChange {
+                group_id: r.config.group_id,
+                new_view: r.view,
+                log_view: r.log_view,
+                op: r.op,
+                commit_op: r.commit_op,
+                from: r.config.replica_id,
+                entries: move tail,
+            },
+        })
+    }
+}
+
+/// Advances timers (heartbeats, lease expiry, view-change timeout, repair retries).
+pub fn Replica.on_tick(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>) {
+    let n = r.config.cluster_size
+    if n <= 1u8 {
+        return
+    }
+
+    // PAR repair retry while Recovering.
+    if r.status is .Recovering {
+        if r.corrupt_op > 0u64 && now_ms >= r.last_heartbeat_sent_ms + r.config.heartbeat_ms {
+            r.last_heartbeat_sent_ms = now_ms
+            for peer in 0u8..n {
+                if peer != r.config.replica_id {
+                    effects.push(Effect.Send {
+                        to: peer,
+                        msg: Message.RequestPrepare {
+                            group_id: r.config.group_id,
+                            view: r.view,
+                            op: r.corrupt_op,
+                            from: r.config.replica_id,
+                        },
+                    })
+                }
+            }
+        }
+        return
+    }
+
+    if r.status is .Normal {
+        if r.is_primary() {
+            recompute_leader_lease(mut r, now_ms)
+            if now_ms >= r.last_heartbeat_sent_ms + r.config.heartbeat_ms {
+                r.last_heartbeat_sent_ms = now_ms
+                let alive = r.alive_mask(now_ms)
+                for peer in 0u8..n {
+                    if peer != r.config.replica_id {
+                        effects.push(Effect.Send {
+                            to: peer,
+                            msg: Message.Commit {
+                                group_id: r.config.group_id,
+                                view: r.view,
+                                commit_op: r.commit_op,
+                                from: r.config.replica_id,
+                                alive_mask: alive,
+                            },
+                        })
+                    }
+                }
+                // Re-send any uncommitted Prepares to peers that have not yet acked them.
+                let cur = r.commit_op + 1u64
+                while cur <= r.op {
+                    if r.ring.get_view(cur) is .Some(slot) {
+                        let acks = slot.prepare_ok_mask
+                        if r.ring.clone_entry(cur) is .Some(entry) {
+                            for peer in 0u8..n {
+                                if peer != r.config.replica_id && (acks & replica_bit(peer)) == 0u64 {
+                                    effects.push(Effect.Send {
+                                        to: peer,
+                                        msg: Message.Prepare {
+                                            group_id: r.config.group_id,
+                                            view: r.view,
+                                            from: r.config.replica_id,
+                                            commit_op: r.commit_op,
+                                            entry: entry.clone(),
+                                        },
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    cur += 1u64
+                }
+            }
+            return
+        }
+
+        // Backup: check if primary went silent past election timeout.
+        if now_ms >= r.last_primary_contact_ms + r.config.election_timeout_ms {
+            let next_v = select_quorum_connected_view(r, r.view + 1u64, now_ms)
+            start_view_change(mut r, next_v, now_ms, mut effects)
+        }
+        return
+    }
+
+    // Status.ViewChange: retransmit SVC/DVC every heartbeat_ms to recover from packet drops,
+    // and advance to the next quorum-connected view if stalled past election_timeout_ms.
+    if now_ms >= r.last_vc_attempt_ms + r.config.election_timeout_ms {
+        let next_v = select_quorum_connected_view(r, r.view + 1u64, now_ms)
+        start_view_change(mut r, next_v, now_ms, mut effects)
+        return
+    }
+    if now_ms >= r.last_heartbeat_sent_ms + r.config.heartbeat_ms {
+        r.last_heartbeat_sent_ms = now_ms
+        let alive = r.alive_mask(now_ms)
+        for peer in 0u8..n {
+            if peer != r.config.replica_id {
+                effects.push(Effect.Send {
+                    to: peer,
+                    msg: Message.StartViewChange {
+                        group_id: r.config.group_id,
+                        new_view: r.view,
+                        from: r.config.replica_id,
+                        alive_mask: alive,
+                    },
+                })
+            }
+        }
+        let target_primary = r.primary()
+        if r.dvc_sent_for_view == r.view && target_primary != r.config.replica_id {
+            let tail = r.ring.collect_tail(1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+            effects.push(Effect.Send {
+                to: target_primary,
+                msg: Message.DoViewChange {
+                    group_id: r.config.group_id,
+                    new_view: r.view,
+                    log_view: r.log_view,
+                    op: r.op,
+                    commit_op: r.commit_op,
+                    from: r.config.replica_id,
+                    entries: move tail,
+                },
+            })
+        }
+    }
+}
+
+/// Records peer liveness on every inbound message from a valid cluster peer.
+priv fn note_peer_contact(mut r: Replica, from: u8, now_ms: u64) {
+    if from < r.config.cluster_size {
+        r.peer_last_seen_ms[from.to_u64()] = if now_ms == 0u64 { 1u64 } else { now_ms }
+    }
+}
+
+/// PreVote runaway-view recovery: if `r` spun up a higher candidate view while isolated in the
+/// minority (never promised any view `> view` via `DoViewChange` or `StartView`), cleanly rejoin
+/// the live majority at `view`, discarding any uncommitted suffix above `commit_op`.
+priv fn maybe_rejoin_live_view(mut r: Replica, view: u64, from: u8, now_ms: u64) {
+    if (r.status is .ViewChange)
+        && view >= r.voted_view
+        && primary_for_view(r.config.group_id, view, r.config.cluster_size) == from
+    {
+        r.view = view
+        r.status = ReplicaStatus.Normal
+        r.lease_valid_until_ms = 0u64
+        r.dkt.clear()
+        r.last_primary_contact_ms = now_ms
+        if r.op > r.commit_op {
+            r.ring.truncate_above(r.commit_op)
+            r.op = r.commit_op
+            r.max_buffered_op = r.commit_op
+            r.last_prepared_checksum = r.last_committed_checksum
+        }
+    }
+}
+
+/// Processes one inbound protocol `Message` at timestamp `now_ms`, appending emitted `Effect`s.
+pub fn Replica.on_message(
+    mut r: Replica,
+    move msg: Message,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    match move msg {
+        Message.Prepare { group_id, view, from, commit_op, entry } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            if !verify_entry_checksum(group_id, entry) {
+                return
+            }
+
+            // PAR/CTRL healing path if we are recovering a corrupted slot.
+            if (r.status is .Recovering) && entry.op == r.corrupt_op {
+                let prev_ok: bool = if entry.op <= 1u64 {
+                    entry.parent_checksum == 0u64
+                } else {
+                    match r.ring.get_view(entry.op - 1u64) {
+                        .Some(prev) => {
+                            (prev.state is .Empty)
+                                || (prev.state is .Corrupted)
+                                || prev.checksum == entry.parent_checksum
+                        },
+                        .None => true,
+                    }
+                }
+                let next_ok: bool = match r.ring.get_view(entry.op + 1u64) {
+                    .Some(nxt) => {
+                        (nxt.state is .Empty)
+                            || (nxt.state is .Corrupted)
+                            || nxt.parent_checksum == entry.checksum
+                    },
+                    .None => true,
+                }
+                if prev_ok && next_ok {
+                    let healed_op = entry.op
+                    let healed_ck = entry.checksum
+                    effects.push(Effect.RepairPersist { entry: entry.clone() })
+                    r.ring.put_prepared(move entry, replica_bit(r.config.replica_id), true)
+                    if healed_op <= r.commit_op {
+                        let _ = r.ring.mark_committed(healed_op)
+                        if healed_op == r.commit_op {
+                            r.last_committed_checksum = healed_ck
+                        }
+                    }
+                    if healed_op == r.op {
+                        r.last_prepared_checksum = healed_ck
+                    }
+                    r.corrupt_op = 0u64
+                    r.status = ReplicaStatus.Normal
+                    r.last_primary_contact_ms = now_ms
+                }
+                return
+            }
+
+            // If sender is in a higher view, request StartView + catchup immediately.
+            if view > r.view {
+                effects.push(Effect.Send {
+                    to: from,
+                    msg: Message.RequestPrepare {
+                        group_id: r.config.group_id,
+                        view: r.view,
+                        op: r.op + 1u64,
+                        from: r.config.replica_id,
+                    },
+                })
+                return
+            }
+            maybe_rejoin_live_view(mut r, view, from, now_ms)
+            if view < r.view || !(r.status is .Normal) {
+                return
+            }
+            if from == r.primary() {
+                r.last_primary_contact_ms = now_ms
+            }
+
+            let e_op = entry.op
+            let e_ck = entry.checksum
+            let e_parent = entry.parent_checksum
+            if e_op <= r.commit_op {
+                // Already committed: re-ack so primary clears retry if ack was dropped.
+                maybe_send_prepare_ok(r, e_op, from, mut effects)
+                return
+            }
+            if !r.ring.can_accept(e_op, r.commit_op) {
+                return
+            }
+
+            if e_op == r.op + 1u64 {
+                if e_parent != r.last_prepared_checksum {
+                    // Chain mismatch (stale entry): request authoritative op from primary.
+                    effects.push(Effect.Send {
+                        to: from,
+                        msg: Message.RequestPrepare {
+                            group_id: r.config.group_id,
+                            view: r.view,
+                            op: e_op,
+                            from: r.config.replica_id,
+                        },
+                    })
+                    return
+                }
+                effects.push(Effect.Persist { entry: entry.clone() })
+                r.ring.put_prepared(move entry, 0u64, false)
+                r.op = e_op
+                if e_op > r.max_buffered_op {
+                    r.max_buffered_op = e_op
+                }
+                r.log_view = r.view
+                r.last_prepared_checksum = e_ck
+                maybe_send_prepare_ok(r, e_op, from, mut effects)
+                drain_buffered_contiguous(mut r, from, mut effects)
+                advance_backup_commits(mut r, commit_op, mut effects)
+            } else if e_op > r.op + 1u64 {
+                // Out-of-order Prepare! Buffer without dropping, NACK missing slots immediately.
+                effects.push(Effect.Persist { entry: entry.clone() })
+                r.ring.put_prepared(move entry, 0u64, false)
+                if e_op > r.max_buffered_op {
+                    r.max_buffered_op = e_op
+                }
+                // Request up to 8 missing ops per arrival to avoid NACK storm.
+                let gap = r.op + 1u64
+                let asked: u64 = 0u64
+                while gap < e_op && asked < 8u64 {
+                    let has_gap: bool = match r.ring.get_view(gap) {
+                        .Some(slot) => !(slot.state is .Empty),
+                        .None => false,
+                    }
+                    if !has_gap {
+                        effects.push(Effect.Send {
+                            to: from,
+                            msg: Message.RequestPrepare {
+                                group_id: r.config.group_id,
+                                view: r.view,
+                                op: gap,
+                                from: r.config.replica_id,
+                            },
+                        })
+                        asked += 1u64
+                    }
+                    gap += 1u64
+                }
+            } else {
+                // Duplicate Prepare for already-prepared op `<= r.op`: re-ack + advance commits.
+                maybe_send_prepare_ok(r, e_op, from, mut effects)
+                advance_backup_commits(mut r, commit_op, mut effects)
+            }
+        },
+
+        Message.PrepareOk { group_id, view, op, from, checksum } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            if !r.is_primary() || view != r.view {
+                return
+            }
+            r.peer_lease_ack_ms[from.to_u64()] = if now_ms == 0u64 { 1u64 } else { now_ms }
+            let _ = r.ring.record_ack(op, checksum, from)
+            advance_primary_commits(mut r, mut effects)
+            recompute_leader_lease(mut r, now_ms)
+        },
+
+        Message.Commit { group_id, view, commit_op, from, alive_mask } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            r.peer_reported_alive[from.to_u64()] = alive_mask
+            if r.status is .Recovering {
+                return
+            }
+            if view > r.view {
+                effects.push(Effect.Send {
+                    to: from,
+                    msg: Message.RequestPrepare {
+                        group_id: r.config.group_id,
+                        view: r.view,
+                        op: r.op + 1u64,
+                        from: r.config.replica_id,
+                    },
+                })
+                return
+            }
+            maybe_rejoin_live_view(mut r, view, from, now_ms)
+            if view < r.view || !(r.status is .Normal) {
+                return
+            }
+            if from == r.primary() {
+                r.last_primary_contact_ms = now_ms
+            }
+            advance_backup_commits(mut r, commit_op, mut effects)
+            // Reply with HeartbeatOk carrying our connectivity mask (renews primary lease + Omni-Paxos info).
+            effects.push(Effect.Send {
+                to: from,
+                msg: Message.HeartbeatOk {
+                    group_id: r.config.group_id,
+                    view: r.view,
+                    commit_op: r.commit_op,
+                    from: r.config.replica_id,
+                    alive_mask: r.alive_mask(now_ms),
+                },
+            })
+            // If behind primary's commit_op, immediately NACK missing ops.
+            if commit_op > r.op {
+                let ask = r.op + 1u64
+                let sent: u64 = 0u64
+                while ask <= commit_op && sent < 8u64 {
+                    let has_it: bool = match r.ring.get_view(ask) {
+                        .Some(slot) => !(slot.state is .Empty) && !(slot.state is .Corrupted),
+                        .None => false,
+                    }
+                    if !has_it {
+                        effects.push(Effect.Send {
+                            to: from,
+                            msg: Message.RequestPrepare {
+                                group_id: r.config.group_id,
+                                view: r.view,
+                                op: ask,
+                                from: r.config.replica_id,
+                            },
+                        })
+                        sent += 1u64
+                    }
+                    ask += 1u64
+                }
+            }
+        },
+
+        Message.HeartbeatOk { group_id, view, commit_op: _, from, alive_mask } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            r.peer_reported_alive[from.to_u64()] = alive_mask
+            if r.is_primary() && view == r.view {
+                r.peer_lease_ack_ms[from.to_u64()] = if now_ms == 0u64 { 1u64 } else { now_ms }
+                recompute_leader_lease(mut r, now_ms)
+            }
+        },
+
+        Message.RequestPrepare { group_id, view, op, from } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            if r.status is .Recovering {
+                return
+            }
+            // If requester is on an older view and we are Normal primary, send StartView first!
+            if view < r.view && r.is_primary() {
+                let tail = r.ring.collect_tail(1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+                effects.push(Effect.Send {
+                    to: from,
+                    msg: Message.StartView {
+                        group_id: r.config.group_id,
+                        new_view: r.view,
+                        op: r.op,
+                        commit_op: r.commit_op,
+                        from: r.config.replica_id,
+                        entries: move tail,
+                    },
+                })
+            }
+            // Any healthy replica with an uncorrupted copy of `op` can answer a repair request!
+            if r.ring.clone_entry(op) is .Some(entry) {
+                effects.push(Effect.Send {
+                    to: from,
+                    msg: Message.Prepare {
+                        group_id: r.config.group_id,
+                        view: r.view,
+                        from: r.config.replica_id,
+                        commit_op: r.commit_op,
+                        entry: move entry,
+                    },
+                })
+            }
+        },
+
+        Message.StartViewChange { group_id, new_view, from, alive_mask } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            r.peer_reported_alive[from.to_u64()] = alive_mask
+            if r.status is .Recovering {
+                return
+            }
+            if new_view < r.view {
+                return
+            }
+            if new_view == r.view && (r.status is .Normal) {
+                // Already Normal in `new_view`: never regress back into ViewChange on a delayed
+                // or duplicated StartViewChange for the current view! If primary, help `from` catch up.
+                if r.is_primary() {
+                    let tail = r.ring.collect_tail(1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+                    effects.push(Effect.Send {
+                        to: from,
+                        msg: Message.StartView {
+                            group_id: r.config.group_id,
+                            new_view: r.view,
+                            op: r.op,
+                            commit_op: r.commit_op,
+                            from: r.config.replica_id,
+                            entries: move tail,
+                        },
+                    })
+                }
+                return
+            }
+            // PreVote / disruption guard: if we are Normal and our primary is actively alive
+            // (or we ARE the active primary with a live quorum lease!), ignore unsolicited SVC
+            // for a higher view from an isolated minority node!
+            if r.status is .Normal {
+                if r.is_primary() && now_ms < r.lease_valid_until_ms {
+                    return
+                }
+                if !r.is_primary() && now_ms < r.last_primary_contact_ms + r.config.election_timeout_ms {
+                    return
+                }
+            }
+            if new_view > r.view {
+                start_view_change(mut r, new_view, now_ms, mut effects)
+            }
+            r.svc_votes_mask = r.svc_votes_mask | replica_bit(from)
+            maybe_send_do_view_change(mut r, now_ms, mut effects)
+        },
+
+        Message.DoViewChange { group_id, new_view, log_view, op, commit_op, from, entries } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            if r.status is .Recovering {
+                return
+            }
+            if new_view < r.view {
+                return
+            }
+            if primary_for_view(r.config.group_id, new_view, r.config.cluster_size) != r.config.replica_id {
+                return
+            }
+            if new_view == r.view && (r.status is .Normal) {
+                // Already active primary for `new_view`: resend StartView to help `from` catch up
+                // instead of reverting ourselves back into ViewChange on a delayed/retransmitted DVC!
+                let tail = r.ring.collect_tail(1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+                effects.push(Effect.Send {
+                    to: from,
+                    msg: Message.StartView {
+                        group_id: r.config.group_id,
+                        new_view: r.view,
+                        op: r.op,
+                        commit_op: r.commit_op,
+                        from: r.config.replica_id,
+                        entries: move tail,
+                    },
+                })
+                return
+            }
+            if new_view > r.view {
+                start_view_change(mut r, new_view, now_ms, mut effects)
+            }
+            if r.status is .ViewChange {
+                // Always fold our own log into the candidate set if not yet included.
+                if (r.dvc_received_mask & replica_bit(r.config.replica_id)) == 0u64 {
+                    let own_tail = r.ring.collect_tail(1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+                    absorb_do_view_change(
+                        mut r,
+                        r.config.replica_id,
+                        r.log_view,
+                        r.op,
+                        r.commit_op,
+                        move own_tail,
+                        now_ms,
+                        mut effects,
+                    )
+                }
+                if r.status is .ViewChange {
+                    absorb_do_view_change(
+                        mut r,
+                        from,
+                        log_view,
+                        op,
+                        commit_op,
+                        move entries,
+                        now_ms,
+                        mut effects,
+                    )
+                }
+            }
+        },
+
+        Message.StartView { group_id, new_view, op, commit_op, from, entries } => {
+            if group_id != r.config.group_id || from >= r.config.cluster_size {
+                return
+            }
+            note_peer_contact(mut r, from, now_ms)
+            if r.status is .Recovering {
+                return
+            }
+            if new_view < r.view {
+                return
+            }
+            if new_view == r.view && (r.status is .Normal) {
+                // Already in this view: still advance commits if lagging.
+                advance_backup_commits(mut r, commit_op, mut effects)
+                return
+            }
+            if primary_for_view(r.config.group_id, new_view, r.config.cluster_size) != from {
+                return
+            }
+
+            r.view = new_view
+            if new_view > r.voted_view {
+                r.voted_view = new_view
+            }
+            r.status = ReplicaStatus.Normal
+            r.lease_valid_until_ms = 0u64
+            r.dkt.clear()
+            r.last_primary_contact_ms = now_ms
+
+            install_view_log(mut r, new_view, op, commit_op, entries, false, mut effects)
+
+            effects.push(Effect.LeaderChanged {
+                group_id: r.config.group_id,
+                view: new_view,
+                primary: from,
+            })
+
+            // Acknowledge all uncommitted entries now in our contiguous prefix so the new primary commits them!
+            let ack_op = r.commit_op + 1u64
+            while ack_op <= r.op {
+                maybe_send_prepare_ok(r, ack_op, from, mut effects)
+                ack_op += 1u64
+            }
+            // Also send HeartbeatOk so new primary can establish its fresh leader lease.
+            effects.push(Effect.Send {
+                to: from,
+                msg: Message.HeartbeatOk {
+                    group_id: r.config.group_id,
+                    view: r.view,
+                    commit_op: r.commit_op,
+                    from: r.config.replica_id,
+                    alive_mask: r.alive_mask(now_ms),
+                },
+            })
+        },
+    }
+}

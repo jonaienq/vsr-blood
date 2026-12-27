@@ -1,0 +1,216 @@
+namespace aorta_vsr
+
+/// One slot in the open-addressed Dirty Key Tracker table.
+@derive(Copy, Eq, Show)
+priv struct DktSlot {
+    key_hash: u64
+    max_op: u64
+    inflight_count: u32
+}
+
+/// FIFO release record linking an uncommitted `op` back to a tracked `key_hash`.
+@derive(Copy, Eq, Show)
+priv struct DktPending {
+    op: u64
+    key_hash: u64
+}
+
+/// Fixed-capacity Dirty Key Tracker (inspired by Valkey DKT & Mako OSDI '25).
+///
+/// Tracks keys touched by in-flight uncommitted VSR+ ops so reads to *other* keys execute
+/// immediately under a valid leader lease without waiting on an in-flight replication/fsync batch.
+/// Uses backshift deletion on open addressing (zero tombstones, zero hot-path allocations).
+pub struct DirtyKeyTracker {
+    priv table: Vec<DktSlot>
+    priv table_mask: u64
+    priv table_cap: u64
+    priv table_len: u64
+    priv max_load: u64
+    priv queue: Vec<DktPending>
+    priv queue_mask: u64
+    priv queue_cap: u64
+    priv q_head: u64
+    priv q_len: u64
+}
+
+/// Normalizes a hash so `0` is reserved as the empty-bucket sentinel.
+priv fn normalize_hash(h: u64) -> u64 {
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Creates a bounded `DirtyKeyTracker` with power-of-two capacity `>= 16`.
+pub fn DirtyKeyTracker.new(requested_cap: u64) -> DirtyKeyTracker {
+    let cap = next_pow2(requested_cap, 16u64)
+    let table: Vec<DktSlot> = Vec.with_capacity<DktSlot>(cap)
+    for _ in 0u64..cap {
+        table.push(DktSlot { key_hash: 0u64, max_op: 0u64, inflight_count: 0u32 })
+    }
+    let queue: Vec<DktPending> = Vec.with_capacity<DktPending>(cap)
+    for _ in 0u64..cap {
+        queue.push(DktPending { op: 0u64, key_hash: 0u64 })
+    }
+    DirtyKeyTracker {
+        table,
+        table_mask: cap - 1u64,
+        table_cap: cap,
+        table_len: 0u64,
+        max_load: (cap * 3u64) / 4u64,
+        queue,
+        queue_mask: cap - 1u64,
+        queue_cap: cap,
+        q_head: 0u64,
+        q_len: 0u64,
+    }
+}
+
+/// Number of distinct dirty keys currently tracked.
+pub fn DirtyKeyTracker.dirty_keys(d: DirtyKeyTracker) -> u64 {
+    d.table_len
+}
+
+/// Number of pending `(op, key_hash)` records awaiting commit release.
+pub fn DirtyKeyTracker.pending_len(d: DirtyKeyTracker) -> u64 {
+    d.q_len
+}
+
+/// Checks whether there is capacity to record `extra_keys` more key writes without overflowing.
+pub fn DirtyKeyTracker.can_mark(d: DirtyKeyTracker, extra_keys: u64) -> bool {
+    (d.q_len + extra_keys <= d.queue_cap) && (d.table_len + extra_keys <= d.max_load)
+}
+
+/// Records that `op` mutates `raw_key_hash`. Returns `false` (fail-closed) if at capacity.
+@overflow(wrap)
+pub fn DirtyKeyTracker.mark_dirty(mut d: DirtyKeyTracker, raw_key_hash: u64, op: u64) -> bool {
+    if d.q_len >= d.queue_cap {
+        return false
+    }
+    let kh = normalize_hash(raw_key_hash)
+    let idx = std.hash.mix64(kh) & d.table_mask
+    let probes: u64 = 0u64
+    while probes < d.table_cap {
+        let cur = d.table[idx]
+        if cur.key_hash == 0u64 {
+            if d.table_len >= d.max_load {
+                return false
+            }
+            d.table[idx] = DktSlot { key_hash: kh, max_op: op, inflight_count: 1u32 }
+            d.table_len += 1u64
+            let q_pos = (d.q_head + d.q_len) & d.queue_mask
+            d.queue[q_pos] = DktPending { op, key_hash: kh }
+            d.q_len += 1u64
+            return true
+        }
+        if cur.key_hash == kh {
+            let new_max = if op > cur.max_op { op } else { cur.max_op }
+            d.table[idx] = DktSlot {
+                key_hash: kh,
+                max_op: new_max,
+                inflight_count: cur.inflight_count + 1u32,
+            }
+            let q_pos = (d.q_head + d.q_len) & d.queue_mask
+            d.queue[q_pos] = DktPending { op, key_hash: kh }
+            d.q_len += 1u64
+            return true
+        }
+        idx = (idx + 1u64) & d.table_mask
+        probes += 1u64
+    }
+    false
+}
+
+/// Returns `0` if `raw_key_hash` is clean relative to `commit_op`, or the highest uncommitted op
+/// touching this key that a read must fence on.
+@overflow(wrap)
+pub fn DirtyKeyTracker.dirty_op(d: DirtyKeyTracker, raw_key_hash: u64, commit_op: u64) -> u64 {
+    if d.table_len == 0u64 {
+        return 0u64
+    }
+    let kh = normalize_hash(raw_key_hash)
+    let idx = std.hash.mix64(kh) & d.table_mask
+    let probes: u64 = 0u64
+    while probes < d.table_cap {
+        let cur = d.table[idx]
+        if cur.key_hash == 0u64 {
+            return 0u64
+        }
+        if cur.key_hash == kh {
+            if cur.max_op > commit_op {
+                return cur.max_op
+            } else {
+                return 0u64
+            }
+        }
+        idx = (idx + 1u64) & d.table_mask
+        probes += 1u64
+    }
+    0u64
+}
+
+/// Decrements the in-flight count for `kh` and backshift-deletes the bucket if it reaches 0.
+@overflow(wrap)
+priv fn dkt_decrement(mut d: DirtyKeyTracker, kh: u64) {
+    let idx = std.hash.mix64(kh) & d.table_mask
+    let probes: u64 = 0u64
+    while probes < d.table_cap {
+        let cur = d.table[idx]
+        if cur.key_hash == 0u64 {
+            return
+        }
+        if cur.key_hash == kh {
+            if cur.inflight_count > 1u32 {
+                d.table[idx] = DktSlot {
+                    key_hash: cur.key_hash,
+                    max_op: cur.max_op,
+                    inflight_count: cur.inflight_count - 1u32,
+                }
+                return
+            }
+            // Backshift-delete to keep linear probing tombstone-free.
+            let hole = idx
+            let next = (hole + 1u64) & d.table_mask
+            while d.table[next].key_hash != 0u64 {
+                let home = std.hash.mix64(d.table[next].key_hash) & d.table_mask
+                let dist_next = (next - home) & d.table_mask
+                let dist_hole = (next - hole) & d.table_mask
+                if dist_next >= dist_hole {
+                    d.table[hole] = d.table[next]
+                    hole = next
+                }
+                next = (next + 1u64) & d.table_mask
+            }
+            d.table[hole] = DktSlot { key_hash: 0u64, max_op: 0u64, inflight_count: 0u32 }
+            if d.table_len > 0u64 {
+                d.table_len -= 1u64
+            }
+            return
+        }
+        idx = (idx + 1u64) & d.table_mask
+        probes += 1u64
+    }
+}
+
+/// Releases all pending dirty-key entries whose `op <= commit_op`.
+@overflow(wrap)
+pub fn DirtyKeyTracker.release_committed(mut d: DirtyKeyTracker, commit_op: u64) {
+    while d.q_len > 0u64 {
+        let front = d.queue[d.q_head]
+        if front.op > commit_op {
+            return
+        }
+        d.q_head = (d.q_head + 1u64) & d.queue_mask
+        d.q_len -= 1u64
+        dkt_decrement(mut d, front.key_hash)
+    }
+}
+
+/// Clears all dirty-key state (called on view change or step-down).
+pub fn DirtyKeyTracker.clear(mut d: DirtyKeyTracker) {
+    if d.table_len > 0u64 {
+        for i in 0u64..d.table_cap {
+            d.table[i] = DktSlot { key_hash: 0u64, max_op: 0u64, inflight_count: 0u32 }
+        }
+    }
+    d.table_len = 0u64
+    d.q_head = 0u64
+    d.q_len = 0u64
+}

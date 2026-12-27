@@ -1,0 +1,270 @@
+namespace aorta_vsr
+
+/// Maximum replicas supported per consensus group (backed by 64-bit quorum bitmasks).
+pub const MAX_CLUSTER_SIZE: u8 = 64u8
+
+/// Redis Cluster CRC16 hash-slot space.
+pub const REDIS_HASH_SLOTS: u16 = 16_384u16
+
+/// Default power-of-two capacity for a replica's in-flight prepare ring.
+pub const DEFAULT_RING_CAP: u64 = 1024u64
+
+/// Default power-of-two capacity for the Dirty Key Tracker table.
+pub const DEFAULT_DKT_CAP: u64 = 4096u64
+
+/// Default heartbeat cadence from primary to backups (ms).
+pub const DEFAULT_HEARTBEAT_MS: u64 = 50u64
+
+/// Default silence window before initiating a view change (ms).
+pub const DEFAULT_ELECTION_TIMEOUT_MS: u64 = 250u64
+
+/// Default monotonic leader-lease duration for 0-RTT primary reads (ms).
+pub const DEFAULT_LEASE_MS: u64 = 150u64
+
+/// Hard wire and WAL frame cap (4 MiB) — fail-closed above this limit.
+pub const MAX_FRAME_BYTES: u64 = 4_194_304u64
+
+/// Maximum log tail entries shipped inline inside one DoViewChange / StartView message.
+pub const MAX_VIEW_CHANGE_TAIL: u64 = 256u64
+
+/// Replication commit-point policy.
+@derive(Copy, Eq, Show)
+pub enum CommitMode {
+    /// Count a replica's ack once the verified Prepare is buffered in RAM (WAL flushes async).
+    QuorumRam,
+    /// Count a replica's ack only after local WAL fdatasync (`WalWritten`) completes.
+    QuorumDurable,
+}
+
+/// Lifecycle state of one VSR+ replica.
+@derive(Copy, Eq, Show)
+pub enum ReplicaStatus {
+    Normal,
+    ViewChange,
+    Recovering,
+}
+
+/// Per-slot state inside the fixed-size PrepareRing.
+@derive(Copy, Eq, Show)
+pub enum SlotState {
+    Empty,
+    Prepared,
+    Committed,
+    Corrupted,
+}
+
+/// Result of checking whether a primary can serve a linearizable read immediately.
+@derive(Copy, Eq, Show)
+pub enum ReadGate {
+    /// Leader lease is valid and key is not dirty: serve locally in 0 RTT.
+    Allowed,
+    /// Key is modified by an in-flight uncommitted op: wait until `commit_op >= op`.
+    FenceOnOp { op: u64 },
+    /// Replica is not currently the active primary; redirect client to `primary_hint`.
+    NotPrimary { primary_hint: u8 },
+    /// Primary's leader lease is not active yet (post-failover guard) or expired under partition.
+    LeaseExpired,
+}
+
+/// Typed failure returned when proposing a new client write batch.
+@derive(Copy, Eq, Show)
+pub enum ProposeError {
+    NotPrimary { primary_hint: u8 },
+    NotNormal,
+    RingFull,
+    DirtyTableFull,
+    PayloadTooLarge,
+}
+
+/// Configuration for a single VSR+ consensus group replica.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub group_id: u16 = 0u16
+    pub replica_id: u8 = 0u8
+    pub cluster_size: u8 = 3u8
+    pub commit_mode: CommitMode = CommitMode.QuorumRam
+    pub ring_cap: u64 = DEFAULT_RING_CAP
+    pub dkt_cap: u64 = DEFAULT_DKT_CAP
+    pub heartbeat_ms: u64 = DEFAULT_HEARTBEAT_MS
+    pub election_timeout_ms: u64 = DEFAULT_ELECTION_TIMEOUT_MS
+    pub lease_ms: u64 = DEFAULT_LEASE_MS
+}
+
+/// One hash-chained replicated log entry.
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub op: u64
+    pub view: u64
+    pub parent_checksum: u64
+    pub checksum: u64
+    pub leader_ts_ms: u64
+    pub client_req_id: u64
+    pub payload: Vec<u8>
+}
+
+/// Protocol messages exchanged between replicas of a group.
+@derive(Eq, Show)
+pub enum Message {
+    Prepare {
+        group_id: u16
+        view: u64
+        from: u8
+        commit_op: u64
+        entry: LogEntry
+    },
+    PrepareOk {
+        group_id: u16
+        view: u64
+        op: u64
+        from: u8
+        checksum: u64
+    },
+    Commit {
+        group_id: u16
+        view: u64
+        commit_op: u64
+        from: u8
+        alive_mask: u64
+    },
+    HeartbeatOk {
+        group_id: u16
+        view: u64
+        commit_op: u64
+        from: u8
+        alive_mask: u64
+    },
+    RequestPrepare {
+        group_id: u16
+        view: u64
+        op: u64
+        from: u8
+    },
+    StartViewChange {
+        group_id: u16
+        new_view: u64
+        from: u8
+        alive_mask: u64
+    },
+    DoViewChange {
+        group_id: u16
+        new_view: u64
+        log_view: u64
+        op: u64
+        commit_op: u64
+        from: u8
+        entries: Vec<LogEntry>
+    },
+    StartView {
+        group_id: u16
+        new_view: u64
+        op: u64
+        commit_op: u64
+        from: u8
+        entries: Vec<LogEntry>
+    },
+}
+
+/// Pure side-effects emitted by `Replica` for the outer I/O or simulator loop to execute.
+@derive(Eq, Show)
+pub enum Effect {
+    Send { to: u8, msg: Message },
+    Persist { entry: LogEntry },
+    Commit { entry: LogEntry },
+    RepairPersist { entry: LogEntry },
+    LeaderChanged { group_id: u16, view: u64, primary: u8 },
+}
+
+/// Deterministic primary replica for `(group_id, view)` spreading leaders across nodes at view 0.
+@overflow(wrap)
+pub fn primary_for_view(group_id: u16, view: u64, cluster_size: u8) -> u8 {
+    let n = if cluster_size == 0u8 { 1u64 } else { cluster_size.to_u64() }
+    ((view + group_id.to_u64()) % n).to_u8()
+}
+
+/// Majority quorum count `floor(n / 2) + 1`.
+pub fn quorum_size(cluster_size: u8) -> u64 {
+    if cluster_size <= 1u8 {
+        1u64
+    } else {
+        (cluster_size.to_u64() / 2u64) + 1u64
+    }
+}
+
+/// Single-bit replica mask for `replica_id < 64`.
+@overflow(wrap)
+pub fn replica_bit(replica_id: u8) -> u64 {
+    if replica_id >= MAX_CLUSTER_SIZE {
+        0u64
+    } else {
+        1u64 << replica_id.to_u64()
+    }
+}
+
+/// Bitmask with bits `0..cluster_size` set.
+@overflow(wrap)
+pub fn cluster_mask(cluster_size: u8) -> u64 {
+    if cluster_size == 0u8 {
+        0u64
+    } else if cluster_size >= MAX_CLUSTER_SIZE {
+        std.u64.MAX
+    } else {
+        (1u64 << cluster_size.to_u64()) - 1u64
+    }
+}
+
+/// Computes the 64-bit chained entry integrity checksum (CRC32C high + WyHash low) over all header
+/// fields, `parent_checksum`, and `payload`.
+@overflow(wrap)
+pub fn compute_entry_checksum(
+    group_id: u16,
+    op: u64,
+    view: u64,
+    parent_checksum: u64,
+    leader_ts_ms: u64,
+    client_req_id: u64,
+    payload: [u8],
+) -> u64 {
+    let hdr = std.bytes.Bytes.with_capacity(48u64)
+    hdr.push_u16_le(group_id)
+    hdr.push_u16_le(0u16)
+    hdr.push_u32_le(payload.len().to_u32())
+    hdr.push_u64_le(op)
+    hdr.push_u64_le(view)
+    hdr.push_u64_le(parent_checksum)
+    hdr.push_u64_le(leader_ts_ms)
+    hdr.push_u64_le(client_req_id)
+
+    let crc_hdr = std.hash.crc32c(hdr.view_of())
+    let crc_all = std.hash.crc32c_from(crc_hdr, payload)
+
+    let wy_seed = std.hash.mix64(parent_checksum ^ op ^ (view << 13u64))
+    let wy_hdr = std.hash.wyhash(hdr.view_of(), wy_seed)
+    let wy_all = std.hash.wyhash(payload, wy_hdr)
+
+    ((crc_all.to_u64()) << 32u64) | (wy_all & 0xffff_ffffu64)
+}
+
+/// Verifies a `LogEntry`'s checksum matches its fields and `group_id`.
+pub fn verify_entry_checksum(group_id: u16, entry: LogEntry) -> bool {
+    let expected = compute_entry_checksum(
+        group_id,
+        entry.op,
+        entry.view,
+        entry.parent_checksum,
+        entry.leader_ts_ms,
+        entry.client_req_id,
+        entry.payload.view_of(),
+    )
+    entry.checksum == expected
+}
+
+/// Rounds `n` up to a power of two (minimum `min_cap`).
+@overflow(wrap)
+pub fn next_pow2(n: u64, min_cap: u64) -> u64 {
+    let target = if n < min_cap { min_cap } else { n }
+    let p: u64 = 1u64
+    while p < target && p < (1u64 << 62u64) {
+        p = p << 1u64
+    }
+    p
+}

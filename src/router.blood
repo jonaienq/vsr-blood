@@ -1,0 +1,130 @@
+namespace aorta_vsr
+
+/// Redis Cluster CRC16-CCITT (XMODEM, polynomial 0x1021, initial value 0x0000).
+@overflow(wrap)
+pub fn crc16_ccitt(data: [u8]) -> u16 {
+    let crc: u16 = 0u16
+    for i in 0u64..data.len() {
+        crc = crc ^ ((data[i].to_u16()) << 8u16)
+        for _ in 0u64..8u64 {
+            if (crc & 0x8000u16) != 0u16 {
+                crc = (crc << 1u16) ^ 0x1021u16
+            } else {
+                crc = crc << 1u16
+            }
+        }
+    }
+    crc
+}
+
+/// Extracts the Redis Cluster `{hashtag}` slice and computes its 16,384-slot ID (`0..16384`).
+///
+/// Exact Redis Cluster rule:
+/// - Find the first `{` in `key`.
+/// - Find the first `}` after that `{`.
+/// - If there is at least one byte between `{` and `}`, hash only that substring;
+///   otherwise hash the entire key.
+pub fn redis_hash_slot(key: [u8]) -> u16 {
+    let n = key.len()
+    let open: u64 = n
+    for i in 0u64..n {
+        if key[i] == 123u8 {
+            open = i
+            break
+        }
+    }
+    if open < n {
+        let close: u64 = n
+        let j = open + 1u64
+        while j < n {
+            if key[j] == 125u8 {
+                close = j
+                break
+            }
+            j += 1u64
+        }
+        if close < n && close > open + 1u64 {
+            return crc16_ccitt(key[(open + 1u64)..close]) & 0x3fffu16
+        }
+    }
+    crc16_ccitt(key) & 0x3fffu16
+}
+
+/// Single authoritative router mapping Redis 16,384 hash-slots to consensus groups (`G`) and
+/// execution cores (`N`), decoupling consensus fan from core count (ADR 0001).
+@derive(Copy, Eq, Show)
+pub struct ClusterRouter {
+    pub num_groups: u16
+    pub num_cores: u16
+    pub num_nodes: u8
+}
+
+/// Creates a validated `ClusterRouter` (clamping zero counts to 1).
+pub fn ClusterRouter.new(num_groups: u16, num_cores: u16, num_nodes: u8) -> ClusterRouter {
+    let g = if num_groups == 0u16 {
+        1u16
+    } else if num_groups > REDIS_HASH_SLOTS {
+        REDIS_HASH_SLOTS
+    } else {
+        num_groups
+    }
+    let c = if num_cores == 0u16 { 1u16 } else { num_cores }
+    let n = if num_nodes == 0u8 { 1u8 } else { num_nodes }
+    ClusterRouter { num_groups: g, num_cores: c, num_nodes: n }
+}
+
+/// Maps a hash-slot `0..16384` to its owning consensus group `0..num_groups`.
+/// Uses contiguous slot ranges so slot migrations stay range-coherent.
+pub fn ClusterRouter.group_for_slot(r: ClusterRouter, slot: u16) -> u16 {
+    let s = (slot & 0x3fffu16).to_u64()
+    ((s * r.num_groups.to_u64()) / REDIS_HASH_SLOTS.to_u64()).to_u16()
+}
+
+/// Maps a key directly to its owning consensus group.
+pub fn ClusterRouter.group_for_key(r: ClusterRouter, key: [u8]) -> u16 {
+    r.group_for_slot(redis_hash_slot(key))
+}
+
+/// Maps a hash-slot `0..16384` to its owning local execution core `0..num_cores`.
+pub fn ClusterRouter.core_for_slot(r: ClusterRouter, slot: u16) -> u16 {
+    let s = (slot & 0x3fffu16).to_u64()
+    ((s * r.num_cores.to_u64()) / REDIS_HASH_SLOTS.to_u64()).to_u16()
+}
+
+/// Maps a key directly to its owning local execution core.
+pub fn ClusterRouter.core_for_key(r: ClusterRouter, key: [u8]) -> u16 {
+    r.core_for_slot(redis_hash_slot(key))
+}
+
+/// Returns the inclusive-start, exclusive-end slot range owned by `group_id`.
+pub fn ClusterRouter.slot_range_for_group(r: ClusterRouter, group_id: u16) -> (u16, u16) {
+    let g = r.num_groups.to_u64()
+    let id = group_id.to_u64()
+    if id >= g {
+        return (0u16, 0u16)
+    }
+    let total = REDIS_HASH_SLOTS.to_u64()
+    let start = ((id * total) + g - 1u64) / g
+    let end = (((id + 1u64) * total) + g - 1u64) / g
+    (start.to_u16(), end.to_u16())
+}
+
+/// Returns the preferred initial primary node for `group_id` (view 0).
+pub fn ClusterRouter.preferred_primary(r: ClusterRouter, group_id: u16) -> u8 {
+    primary_for_view(group_id, 0u64, r.num_nodes)
+}
+
+/// Checks whether every key in `keys` maps to the same consensus group (for MSET/RENAME/COPY).
+/// Returns `.Some(group_id)` if co-located (and non-empty), else `.None` (`-ERR CROSSSLOT`).
+pub fn ClusterRouter.colocated_group(r: ClusterRouter, keys: [Vec<u8>]) -> Option<u16> {
+    if keys.len() == 0u64 {
+        return .None
+    }
+    let first = r.group_for_key(keys[0u64].view_of())
+    for i in 1u64..keys.len() {
+        if r.group_for_key(keys[i].view_of()) != first {
+            return .None
+        }
+    }
+    .Some(first)
+}

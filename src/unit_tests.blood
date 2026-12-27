@@ -1,0 +1,184 @@
+namespace aorta_vsr
+
+test "redis_crc16_spec_vectors" {
+    // Official XMODEM CRC16-CCITT test vector: "123456789" -> 0x31C3
+    assert crc16_ccitt("123456789") == 0x31c3u16
+    assert redis_hash_slot("123456789") == (0x31c3u16 & 0x3fffu16)
+
+    // Redis Cluster {hashtag} extraction rules
+    let s1 = redis_hash_slot("{user1000}.following")
+    let s2 = redis_hash_slot("{user1000}.followers")
+    assert s1 == s2
+
+    // Empty braces {} hash the entire key
+    assert redis_hash_slot("foo{}{bar}") != redis_hash_slot("bar")
+    // Nested braces take first `{` to first `}` after it -> "{bar"
+    assert redis_hash_slot("foo{{bar}}zap") == redis_hash_slot("{bar")
+    // Multiple brace pairs use the first non-empty pair -> "bar"
+    assert redis_hash_slot("foo{bar}{zap}") == redis_hash_slot("bar")
+}
+
+test "router_covers_all_16384_slots_and_decouples_groups_from_cores" {
+    let r = ClusterRouter.new(6u16, 16u16, 3u8)
+    assert r.num_groups == 6u16
+    assert r.num_cores == 16u16
+
+    // Slot ranges partition [0, 16384) cleanly with zero gaps and zero overlaps.
+    let cursor: u16 = 0u16
+    for g in 0u16..6u16 {
+        let (lo, hi) = r.slot_range_for_group(g)
+        assert lo == cursor
+        assert hi > lo
+        for s in lo..hi {
+            assert r.group_for_slot(s) == g
+        }
+        cursor = hi
+    }
+    assert cursor == REDIS_HASH_SLOTS
+
+    // Preferred primaries at view 0 spread evenly across 3 nodes: 0, 1, 2, 0, 1, 2.
+    assert r.preferred_primary(0u16) == 0u8
+    assert r.preferred_primary(1u16) == 1u8
+    assert r.preferred_primary(2u16) == 2u8
+    assert r.preferred_primary(3u16) == 0u8
+    assert r.preferred_primary(4u16) == 1u8
+    assert r.preferred_primary(5u16) == 2u8
+
+    // Hash-tagged keys co-locate onto the same group.
+    let coloc: Vec<Vec<u8>> = [
+        std.bytes.of_str("{acct:42}:balance"),
+        std.bytes.of_str("{acct:42}:meta"),
+    ]
+    assert r.colocated_group(coloc.view_of()) is .Some(_)
+}
+
+test "prepare_ring_bounds_and_recycling" {
+    let ring = PrepareRing.new(8u64)
+    assert ring.capacity() == 8u64
+
+    // Fill 7 uncommitted slots (ops 1..=7) with commit_op = 0.
+    for op in 1u64..=7u64 {
+        assert ring.can_accept(op, 0u64)
+        let e = LogEntry {
+            op,
+            view: 0u64,
+            parent_checksum: 0u64,
+            checksum: op * 17u64,
+            leader_ts_ms: 100u64,
+            client_req_id: op,
+            payload: std.bytes.of_str("val"),
+        }
+        ring.put_prepared(move e, 1u64, true)
+    }
+
+    // Op 8 exceeds uncommitted window (8 - 0 >= 8) -> fail-closed!
+    assert !ring.can_accept(8u64, 0u64)
+
+    // Once ops 1 and 2 commit, slots 8 and 9 become recyclable.
+    assert ring.mark_committed(1u64)
+    assert ring.mark_committed(2u64)
+    assert ring.can_accept(8u64, 2u64)
+    assert ring.can_accept(9u64, 2u64)
+    assert !ring.can_accept(10u64, 2u64)
+}
+
+test "dkt_dirty_tracking_backshift_and_bounds" {
+    let dkt = DirtyKeyTracker.new(16u64)
+    assert dkt.dirty_op(101u64, 0u64) == 0u64
+
+    // Two pipelined ops touching the same key 101, plus distinct key 202.
+    assert dkt.mark_dirty(101u64, 5u64)
+    assert dkt.mark_dirty(202u64, 6u64)
+    assert dkt.mark_dirty(101u64, 9u64)
+    assert dkt.dirty_keys() == 2u64
+    assert dkt.dirty_op(101u64, 4u64) == 9u64
+    assert dkt.dirty_op(202u64, 4u64) == 6u64
+    assert dkt.dirty_op(303u64, 4u64) == 0u64
+
+    // Committing op 6 clears key 202 while key 101 remains dirty until op 9.
+    dkt.release_committed(6u64)
+    assert dkt.dirty_op(202u64, 6u64) == 0u64
+    assert dkt.dirty_op(101u64, 6u64) == 9u64
+    assert dkt.dirty_keys() == 1u64
+
+    // Committing op 9 clears everything cleanly.
+    dkt.release_committed(9u64)
+    assert dkt.dirty_keys() == 0u64
+    assert dkt.pending_len() == 0u64
+    assert dkt.dirty_op(101u64, 9u64) == 0u64
+
+    // Fill to max load (12 of 16) and verify fail-closed rejection (Never-OOM).
+    for k in 1u64..=12u64 {
+        assert dkt.mark_dirty(k * 997u64, 10u64 + k)
+    }
+    assert !dkt.mark_dirty(999_999u64, 99u64)
+}
+
+test "wire_roundtrip_all_messages_and_fail_closed_rejects" {
+    let ck = compute_entry_checksum(2u16, 1u64, 0u64, 0u64, 555u64, 77u64, "hello")
+    let e = LogEntry {
+        op: 1u64,
+        view: 0u64,
+        parent_checksum: 0u64,
+        checksum: ck,
+        leader_ts_ms: 555u64,
+        client_req_id: 77u64,
+        payload: std.bytes.of_str("hello"),
+    }
+    let msgs: Vec<Message> = [
+        Message.Prepare { group_id: 2u16, view: 0u64, from: 0u8, commit_op: 0u64, entry: e.clone() },
+        Message.PrepareOk { group_id: 2u16, view: 0u64, op: 1u64, from: 1u8, checksum: ck },
+        Message.Commit { group_id: 2u16, view: 0u64, commit_op: 1u64, from: 0u8, alive_mask: 7u64 },
+        Message.HeartbeatOk { group_id: 2u16, view: 0u64, commit_op: 1u64, from: 2u8, alive_mask: 7u64 },
+        Message.RequestPrepare { group_id: 2u16, view: 0u64, op: 1u64, from: 2u8 },
+        Message.StartViewChange { group_id: 2u16, new_view: 1u64, from: 1u8, alive_mask: 6u64 },
+        Message.DoViewChange { group_id: 2u16, new_view: 1u64, log_view: 0u64, op: 1u64, commit_op: 1u64, from: 1u8, entries: [e.clone()] },
+        Message.StartView { group_id: 2u16, new_view: 1u64, op: 1u64, commit_op: 1u64, from: 1u8, entries: [move e] },
+    ]
+
+    // Encode all 8 messages back-to-back into one pipelined buffer and decode sequentially.
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..msgs.len() {
+        encode_message(msgs[i], mut buf)?
+    }
+    let view = buf.view_of()
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    while pos < view.len() {
+        let (decoded, used) = decode_message(view[pos..view.len()])?
+        assert decoded == msgs[idx]
+        pos += used
+        idx += 1u64
+    }
+    assert idx == 8u64
+
+    // Fail-closed checks: bad magic, unsupported version, unknown tag, truncated, oversize frame.
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_u32_le(0x1122_3344u32)
+    bad_magic.push_u64_le(0u64)
+    assert (try decode_message(bad_magic.view_of())) is .Err(.BadMagic)
+
+    let bad_ver = std.bytes.Bytes.new()
+    bad_ver.push_u32_le(WIRE_MAGIC)
+    bad_ver.push_byte(99u8)
+    bad_ver.push_byte(1u8)
+    bad_ver.push_u16_le(0u16)
+    bad_ver.push_u32_le(0u32)
+    assert (try decode_message(bad_ver.view_of())) is .Err(.UnsupportedVersion { version: 99u8 })
+
+    let bad_tag = std.bytes.Bytes.new()
+    bad_tag.push_u32_le(WIRE_MAGIC)
+    bad_tag.push_byte(WIRE_VERSION)
+    bad_tag.push_byte(250u8)
+    bad_tag.push_u16_le(0u16)
+    bad_tag.push_u32_le(0u32)
+    assert (try decode_message(bad_tag.view_of())) is .Err(.UnknownTag { tag: 250u8 })
+
+    let oversize = std.bytes.Bytes.new()
+    oversize.push_u32_le(WIRE_MAGIC)
+    oversize.push_byte(WIRE_VERSION)
+    oversize.push_byte(2u8)
+    oversize.push_u16_le(0u16)
+    oversize.push_u32_le((MAX_FRAME_BYTES + 1u64).to_u32())
+    assert (try decode_message(oversize.view_of())) is .Err(.FrameTooLarge { .. })
+}

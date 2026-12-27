@@ -1,0 +1,4 @@
+Package {
+    name: "aorta_vsr"
+    version: "0.1.0"
+}

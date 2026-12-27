@@ -1,0 +1,256 @@
+namespace aorta_vsr
+
+/// One fixed slot inside the bounded `PrepareRing`.
+pub struct RingSlot {
+    pub state: SlotState
+    pub op: u64
+    pub view: u64
+    pub parent_checksum: u64
+    pub checksum: u64
+    pub leader_ts_ms: u64
+    pub client_req_id: u64
+    pub durable_local: bool
+    pub prepare_ok_mask: u64
+    pub payload: Vec<u8>
+}
+
+/// Constructs an empty ring slot.
+priv fn empty_ring_slot() -> RingSlot {
+    RingSlot {
+        state: SlotState.Empty,
+        op: 0u64,
+        view: 0u64,
+        parent_checksum: 0u64,
+        checksum: 0u64,
+        leader_ts_ms: 0u64,
+        client_req_id: 0u64,
+        durable_local: false,
+        prepare_ok_mask: 0u64,
+        payload: [],
+    }
+}
+
+/// Fixed-size, power-of-two ring buffer holding in-flight and recent committed VSR+ entries.
+/// Never grows past `cap` slots (Never-OOM by construction).
+pub struct PrepareRing {
+    priv slots: Vec<RingSlot>
+    priv mask: u64
+    priv cap: u64
+}
+
+/// Creates a bounded `PrepareRing` with power-of-two capacity `>= 8`.
+pub fn PrepareRing.new(requested_cap: u64) -> PrepareRing {
+    let cap = next_pow2(requested_cap, 8u64)
+    let slots: Vec<RingSlot> = Vec.with_capacity<RingSlot>(cap)
+    for _ in 0u64..cap {
+        slots.push(empty_ring_slot())
+    }
+    PrepareRing {
+        slots,
+        mask: cap - 1u64,
+        cap,
+    }
+}
+
+/// Returns the fixed capacity of the ring.
+pub fn PrepareRing.capacity(r: PrepareRing) -> u64 {
+    r.cap
+}
+
+/// Maps `op` to its fixed slot index.
+pub fn PrepareRing.slot_index(r: PrepareRing, op: u64) -> u64 {
+    op & r.mask
+}
+
+/// Checks whether `op` can be stored without overflowing the uncommitted ring window
+/// or clobbering an uncommitted/corrupted slot from an earlier op.
+pub fn PrepareRing.can_accept(r: PrepareRing, op: u64, commit_op: u64) -> bool {
+    if op == 0u64 {
+        return false
+    }
+    if op > commit_op && (op - commit_op) >= r.cap {
+        return false
+    }
+    let idx = r.slot_index(op)
+    let slot = r.slots[idx]
+    if slot.state is .Empty {
+        return true
+    }
+    if slot.op == op {
+        return true
+    }
+    // Only safe to recycle a slot belonging to an older already-committed op.
+    slot.op <= commit_op && slot.state is .Committed
+}
+
+/// Returns a borrowed view of `op` if present in the ring and not empty.
+pub fn PrepareRing.get_view(r: PrepareRing, op: u64) -> Option<view RingSlot> from { r } {
+    if op == 0u64 {
+        return .None
+    }
+    let idx = r.slot_index(op)
+    if !(r.slots[idx].state is .Empty) && r.slots[idx].op == op {
+        r.slots.get_view(idx)
+    } else {
+        .None
+    }
+}
+
+/// Extracts a cloned `LogEntry` for `op` if present and uncorrupted.
+pub fn PrepareRing.clone_entry(r: PrepareRing, op: u64) -> Option<LogEntry> {
+    if op == 0u64 {
+        return .None
+    }
+    let idx = r.slot_index(op)
+    let s = r.slots[idx]
+    if s.op != op || (s.state is .Empty) || (s.state is .Corrupted) {
+        return .None
+    }
+    .Some(LogEntry {
+        op: s.op,
+        view: s.view,
+        parent_checksum: s.parent_checksum,
+        checksum: s.checksum,
+        leader_ts_ms: s.leader_ts_ms,
+        client_req_id: s.client_req_id,
+        payload: s.payload.clone(),
+    })
+}
+
+/// Inserts or overwrites a slot with a prepared `LogEntry`.
+pub fn PrepareRing.put_prepared(
+    mut r: PrepareRing,
+    move entry: LogEntry,
+    initial_ack_mask: u64,
+    durable_local: bool,
+) {
+    let idx = r.slot_index(entry.op)
+    let slot = RingSlot {
+        state: SlotState.Prepared,
+        op: entry.op,
+        view: entry.view,
+        parent_checksum: entry.parent_checksum,
+        checksum: entry.checksum,
+        leader_ts_ms: entry.leader_ts_ms,
+        client_req_id: entry.client_req_id,
+        durable_local,
+        prepare_ok_mask: initial_ack_mask,
+        payload: move entry.payload,
+    }
+    let _ = std.mem.replace(mut r.slots[idx], move slot)
+}
+
+/// Records an acknowledgment bit for `(op, checksum, replica_id)` and returns the updated ack count.
+/// Validates `checksum` rather than creation `view` so uncommitted entries inherited across a
+/// view change can be acknowledged in the new view without altering their immutable hash chain.
+pub fn PrepareRing.record_ack(
+    mut r: PrepareRing,
+    op: u64,
+    checksum: u64,
+    replica_id: u8,
+) -> u64 {
+    if op == 0u64 {
+        return 0u64
+    }
+    let idx = r.slot_index(op)
+    if r.slots[idx].op != op {
+        return 0u64
+    }
+    if (r.slots[idx].state is .Empty) || (r.slots[idx].state is .Corrupted) {
+        return 0u64
+    }
+    if checksum != 0u64 && r.slots[idx].checksum != checksum {
+        return 0u64
+    }
+    r.slots[idx].prepare_ok_mask = r.slots[idx].prepare_ok_mask | replica_bit(replica_id)
+    std.u64.popcount(r.slots[idx].prepare_ok_mask)
+}
+
+/// Marks a slot durable locally and optionally sets `self_id`'s ack bit, returning updated ack count.
+pub fn PrepareRing.mark_durable(mut r: PrepareRing, op: u64, self_id: u8) -> u64 {
+    if op == 0u64 {
+        return 0u64
+    }
+    let idx = r.slot_index(op)
+    if r.slots[idx].op != op || (r.slots[idx].state is .Empty) || (r.slots[idx].state is .Corrupted) {
+        return 0u64
+    }
+    r.slots[idx].durable_local = true
+    r.slots[idx].prepare_ok_mask = r.slots[idx].prepare_ok_mask | replica_bit(self_id)
+    std.u64.popcount(r.slots[idx].prepare_ok_mask)
+}
+
+/// Transitions a prepared slot to `Committed`.
+pub fn PrepareRing.mark_committed(mut r: PrepareRing, op: u64) -> bool {
+    if op == 0u64 {
+        return false
+    }
+    let idx = r.slot_index(op)
+    if r.slots[idx].op != op || !(r.slots[idx].state is .Prepared) {
+        return false
+    }
+    r.slots[idx].state = SlotState.Committed
+    true
+}
+
+/// Marks a slot `Corrupted` for PAR/CTRL peer repair (preserving `op` and clearing corrupt payload).
+pub fn PrepareRing.mark_corrupted(mut r: PrepareRing, op: u64) {
+    if op == 0u64 {
+        return
+    }
+    let idx = r.slot_index(op)
+    r.slots[idx].state = SlotState.Corrupted
+    r.slots[idx].op = op
+    r.slots[idx].prepare_ok_mask = 0u64
+    r.slots[idx].durable_local = false
+    r.slots[idx].payload.clear()
+}
+
+/// Returns whether `op` is currently marked `Corrupted`.
+pub fn PrepareRing.is_corrupted(r: PrepareRing, op: u64) -> bool {
+    if op == 0u64 {
+        return false
+    }
+    let idx = r.slot_index(op)
+    r.slots[idx].op == op && (r.slots[idx].state is .Corrupted)
+}
+
+/// Clears uncommitted slots strictly above `keep_op` (used during view-change suffix reconciliation).
+pub fn PrepareRing.truncate_above(mut r: PrepareRing, keep_op: u64) {
+    for i in 0u64..r.cap {
+        if !(r.slots[i].state is .Empty) && r.slots[i].op > keep_op {
+            let _ = std.mem.replace(mut r.slots[i], empty_ring_slot())
+        }
+    }
+}
+
+/// Collects up to `max_entries` contiguous entries ending at `high_op` (for DoViewChange/StartView).
+pub fn PrepareRing.collect_tail(
+    r: PrepareRing,
+    from_op: u64,
+    high_op: u64,
+    max_entries: u64,
+) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    if high_op == 0u64 || max_entries == 0u64 {
+        return out
+    }
+    let min_start = if from_op == 0u64 { 1u64 } else { from_op }
+    let window_start = if high_op > max_entries {
+        high_op - max_entries + 1u64
+    } else {
+        1u64
+    }
+    let start = if min_start > window_start { min_start } else { window_start }
+    if start > high_op {
+        return out
+    }
+    let cur = start
+    while cur <= high_op {
+        if r.clone_entry(cur) is .Some(entry) {
+            out.push(move entry)
+        }
+        cur += 1u64
+    }
+    out
+}
