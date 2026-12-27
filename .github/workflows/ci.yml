@@ -22,7 +22,7 @@ jobs:
           mkdir -p "$HOME/.local/blood"
           tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          blood --version
+          "$HOME/.local/blood/blood" --version
       - name: Check, lint, and deterministic simulation tests
         run: |
           blood check
