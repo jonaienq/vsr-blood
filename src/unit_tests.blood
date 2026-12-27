@@ -65,6 +65,7 @@ test "prepare_ring_bounds_and_recycling" {
             parent_checksum: 0u64,
             checksum: op * 17u64,
             leader_ts_ms: 100u64,
+            client_id: 1u64,
             client_req_id: op,
             payload: std.bytes.of_str("val"),
         }
@@ -114,14 +115,55 @@ test "dkt_dirty_tracking_backshift_and_bounds" {
     assert !dkt.mark_dirty(999_999u64, 99u64)
 }
 
+test "client_table_dedup_reply_cache_truncation_and_eviction" {
+    let ct = ClientTable.new(8u64)
+    assert ct.capacity() == 8u64
+
+    // Unknown client and stateless client_id == 0 both allow fresh requests.
+    assert ct.check(0u64, 1u64) is .NewRequest
+    assert ct.check(10u64, 1u64) is .NewRequest
+
+    // Record in-flight -> duplicate returns DuplicateInFlight, newer req_id returns NewRequest.
+    ct.record_inflight(10u64, 2u64, 5u64)
+    assert ct.check(10u64, 2u64) == ClientCheck.DuplicateInFlight { op: 5u64 }
+    assert ct.check(10u64, 1u64) is .Stale
+    assert ct.check(10u64, 3u64) is .NewRequest
+
+    // Commit and cache reply -> duplicate returns cached reply bytes.
+    ct.record_committed(10u64, 2u64, 5u64, [])
+    assert ct.cache_reply(10u64, 2u64, std.bytes.of_str("+OK\r\n"))
+    assert ct.check(10u64, 2u64) == ClientCheck.DuplicateCommitted {
+        op: 5u64,
+        reply: std.bytes.of_str("+OK\r\n"),
+    }
+
+    // Truncating uncommitted ops above op 5 drops higher in-flight session while keeping committed session.
+    ct.record_inflight(11u64, 1u64, 8u64)
+    ct.drop_inflight_above(5u64)
+    assert ct.check(11u64, 1u64) is .NewRequest
+    assert ct.check(10u64, 2u64) is .DuplicateCommitted { .. }
+
+    // Fill all 8 slots (7 committed + 1 in-flight), then insert a 9th client:
+    // oldest committed session (client 10) is evicted while in-flight session (client 20) survives!
+    for c in 101u64..=106u64 {
+        ct.record_committed(c, 1u64, c, std.bytes.of_str("ok"))
+    }
+    ct.record_inflight(20u64, 1u64, 200u64)
+    ct.record_committed(999u64, 1u64, 999u64, std.bytes.of_str("fresh"))
+    assert ct.check(10u64, 2u64) is .NewRequest
+    assert ct.check(20u64, 1u64) == ClientCheck.DuplicateInFlight { op: 200u64 }
+    assert ct.check(999u64, 1u64) is .DuplicateCommitted { .. }
+}
+
 test "wire_roundtrip_all_messages_and_fail_closed_rejects" {
-    let ck = compute_entry_checksum(2u16, 1u64, 0u64, 0u64, 555u64, 77u64, "hello")
+    let ck = compute_entry_checksum(2u16, 1u64, 0u64, 0u64, 555u64, 42u64, 77u64, "hello")
     let e = LogEntry {
         op: 1u64,
         view: 0u64,
         parent_checksum: 0u64,
         checksum: ck,
         leader_ts_ms: 555u64,
+        client_id: 42u64,
         client_req_id: 77u64,
         payload: std.bytes.of_str("hello"),
     }
@@ -133,10 +175,36 @@ test "wire_roundtrip_all_messages_and_fail_closed_rejects" {
         Message.RequestPrepare { group_id: 2u16, view: 0u64, op: 1u64, from: 2u8 },
         Message.StartViewChange { group_id: 2u16, new_view: 1u64, from: 1u8, alive_mask: 6u64 },
         Message.DoViewChange { group_id: 2u16, new_view: 1u64, log_view: 0u64, op: 1u64, commit_op: 1u64, from: 1u8, entries: [e.clone()] },
-        Message.StartView { group_id: 2u16, new_view: 1u64, op: 1u64, commit_op: 1u64, from: 1u8, entries: [move e] },
+        Message.StartView { group_id: 2u16, new_view: 1u64, op: 1u64, commit_op: 1u64, from: 1u8, entries: [e.clone()] },
+        Message.GetState { group_id: 2u16, view: 1u64, from: 2u8, from_op: 0u64 },
+        Message.NewState {
+            group_id: 2u16,
+            view: 1u64,
+            from: 1u8,
+            op: 1u64,
+            commit_op: 1u64,
+            checkpoint_op: 0u64,
+            checkpoint_view: 0u64,
+            checkpoint_checksum: 0u64,
+            entries: [e.clone()],
+        },
+        Message.Recovery { group_id: 2u16, from: 2u8, nonce: 0xdead_beef_cafeu64 },
+        Message.RecoveryResponse {
+            group_id: 2u16,
+            view: 1u64,
+            nonce: 0xdead_beef_cafeu64,
+            from: 1u8,
+            is_primary: true,
+            op: 1u64,
+            commit_op: 1u64,
+            checkpoint_op: 0u64,
+            checkpoint_view: 0u64,
+            checkpoint_checksum: 0u64,
+            entries: [move e],
+        },
     ]
 
-    // Encode all 8 messages back-to-back into one pipelined buffer and decode sequentially.
+    // Encode all 12 messages back-to-back into one pipelined buffer and decode sequentially.
     let buf = std.bytes.Bytes.new()
     for i in 0u64..msgs.len() {
         encode_message(msgs[i], mut buf)?
@@ -150,7 +218,7 @@ test "wire_roundtrip_all_messages_and_fail_closed_rejects" {
         pos += used
         idx += 1u64
     }
-    assert idx == 8u64
+    assert idx == 12u64
 
     // Fail-closed checks: bad magic, unsupported version, unknown tag, truncated, oversize frame.
     let bad_magic = std.bytes.Bytes.new()

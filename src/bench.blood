@@ -25,10 +25,27 @@ pub fn bench_dkt_cycle(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// Benchmarks bounded `ClientTable` check + record_inflight + record_committed cycle.
+pub fn bench_client_table_dedup(mut b: std.perf.Bencher) -> u64 {
+    let ct = ClientTable.new(128u64)
+    let seq: u64 = 1u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let cid = (seq & 63u64) + 1u64
+        if ct.check(cid, seq) is .NewRequest {
+            ct.record_inflight(cid, seq, seq)
+            ct.record_committed(cid, seq, seq, [])
+            acc = acc.wrapping_add(seq)
+        }
+        seq = seq.wrapping_add(1u64)
+    }
+    acc
+}
+
 /// Benchmarks binary wire encode + decode round-trip for a 64-byte `Prepare` message.
 pub fn bench_wire_prepare_roundtrip(mut b: std.perf.Bencher) -> u64 {
     let payload = std.bytes.of_str("SET user:00000001:profile 0123456789abcdef0123456789abcdef012345")
-    let ck = compute_entry_checksum(0u16, 1u64, 0u64, 0u64, 1000u64, 1u64, payload.view_of())
+    let ck = compute_entry_checksum(0u16, 1u64, 0u64, 0u64, 1000u64, 7u64, 1u64, payload.view_of())
     let msg = Message.Prepare {
         group_id: 0u16,
         view: 0u64,
@@ -40,6 +57,7 @@ pub fn bench_wire_prepare_roundtrip(mut b: std.perf.Bencher) -> u64 {
             parent_checksum: 0u64,
             checksum: ck,
             leader_ts_ms: 1000u64,
+            client_id: 7u64,
             client_req_id: 1u64,
             payload,
         },

@@ -15,7 +15,7 @@ pub const DEFAULT_DKT_CAP: u64 = 4096u64
 /// Default heartbeat cadence from primary to backups (ms).
 pub const DEFAULT_HEARTBEAT_MS: u64 = 50u64
 
-/// Default silence window before initiating a view change (ms).
+/// Default base silence window before initiating a view change (ms).
 pub const DEFAULT_ELECTION_TIMEOUT_MS: u64 = 250u64
 
 /// Default monotonic leader-lease duration for 0-RTT primary reads (ms).
@@ -24,8 +24,11 @@ pub const DEFAULT_LEASE_MS: u64 = 150u64
 /// Hard wire and WAL frame cap (4 MiB) — fail-closed above this limit.
 pub const MAX_FRAME_BYTES: u64 = 4_194_304u64
 
-/// Maximum log tail entries shipped inline inside one DoViewChange / StartView message.
+/// Maximum log tail entries shipped inline inside one DoViewChange / StartView / NewState message.
 pub const MAX_VIEW_CHANGE_TAIL: u64 = 256u64
+
+/// Maximum exponential backoff multiplier for view-change retry timeouts.
+pub const MAX_VC_BACKOFF_SHIFT: u64 = 3u64
 
 /// Replication commit-point policy.
 @derive(Copy, Eq, Show)
@@ -66,6 +69,17 @@ pub enum ReadGate {
     LeaseExpired,
 }
 
+/// Outcome of submitting a client-session-tracked request via `Replica.propose_client`.
+@derive(Eq, Show)
+pub enum ProposeOutcome {
+    /// Fresh op proposed and replicated.
+    Proposed { op: u64 },
+    /// Duplicate of an already in-flight op (no duplicate log entry written).
+    InFlight { op: u64 },
+    /// Duplicate of an already committed op (returns cached reply without re-execution).
+    CachedReply { op: u64, reply: Vec<u8> },
+}
+
 /// Typed failure returned when proposing a new client write batch.
 @derive(Copy, Eq, Show)
 pub enum ProposeError {
@@ -74,6 +88,7 @@ pub enum ProposeError {
     RingFull,
     DirtyTableFull,
     PayloadTooLarge,
+    StaleRequest,
 }
 
 /// Configuration for a single VSR+ consensus group replica.
@@ -85,6 +100,7 @@ pub struct Config {
     pub commit_mode: CommitMode = CommitMode.QuorumRam
     pub ring_cap: u64 = DEFAULT_RING_CAP
     pub dkt_cap: u64 = DEFAULT_DKT_CAP
+    pub client_table_cap: u64 = DEFAULT_CLIENT_TABLE_CAP
     pub heartbeat_ms: u64 = DEFAULT_HEARTBEAT_MS
     pub election_timeout_ms: u64 = DEFAULT_ELECTION_TIMEOUT_MS
     pub lease_ms: u64 = DEFAULT_LEASE_MS
@@ -98,6 +114,7 @@ pub struct LogEntry {
     pub parent_checksum: u64
     pub checksum: u64
     pub leader_ts_ms: u64
+    pub client_id: u64
     pub client_req_id: u64
     pub payload: Vec<u8>
 }
@@ -162,6 +179,41 @@ pub enum Message {
         from: u8
         entries: Vec<LogEntry>
     },
+    GetState {
+        group_id: u16
+        view: u64
+        from: u8
+        from_op: u64
+    },
+    NewState {
+        group_id: u16
+        view: u64
+        from: u8
+        op: u64
+        commit_op: u64
+        checkpoint_op: u64
+        checkpoint_view: u64
+        checkpoint_checksum: u64
+        entries: Vec<LogEntry>
+    },
+    Recovery {
+        group_id: u16
+        from: u8
+        nonce: u64
+    },
+    RecoveryResponse {
+        group_id: u16
+        view: u64
+        nonce: u64
+        from: u8
+        is_primary: bool
+        op: u64
+        commit_op: u64
+        checkpoint_op: u64
+        checkpoint_view: u64
+        checkpoint_checksum: u64
+        entries: Vec<LogEntry>
+    },
 }
 
 /// Pure side-effects emitted by `Replica` for the outer I/O or simulator loop to execute.
@@ -169,8 +221,16 @@ pub enum Message {
 pub enum Effect {
     Send { to: u8, msg: Message },
     Persist { entry: LogEntry },
+    PersistView { group_id: u16, view: u64 },
     Commit { entry: LogEntry },
     RepairPersist { entry: LogEntry },
+    NeedCheckpoint {
+        group_id: u16
+        from: u8
+        checkpoint_op: u64
+        checkpoint_view: u64
+        checkpoint_checksum: u64
+    },
     LeaderChanged { group_id: u16, view: u64, primary: u8 },
 }
 
@@ -221,10 +281,11 @@ pub fn compute_entry_checksum(
     view: u64,
     parent_checksum: u64,
     leader_ts_ms: u64,
+    client_id: u64,
     client_req_id: u64,
     payload: [u8],
 ) -> u64 {
-    let hdr = std.bytes.Bytes.with_capacity(48u64)
+    let hdr = std.bytes.Bytes.with_capacity(56u64)
     hdr.push_u16_le(group_id)
     hdr.push_u16_le(0u16)
     hdr.push_u32_le(payload.len().to_u32())
@@ -232,6 +293,7 @@ pub fn compute_entry_checksum(
     hdr.push_u64_le(view)
     hdr.push_u64_le(parent_checksum)
     hdr.push_u64_le(leader_ts_ms)
+    hdr.push_u64_le(client_id)
     hdr.push_u64_le(client_req_id)
 
     let crc_hdr = std.hash.crc32c(hdr.view_of())
@@ -252,6 +314,7 @@ pub fn verify_entry_checksum(group_id: u16, entry: LogEntry) -> bool {
         entry.view,
         entry.parent_checksum,
         entry.leader_ts_ms,
+        entry.client_id,
         entry.client_req_id,
         entry.payload.view_of(),
     )

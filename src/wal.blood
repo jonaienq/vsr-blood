@@ -6,8 +6,8 @@ pub const WAL_MAGIC: u32 = 0x5741_5641u32
 /// WAL format version.
 pub const WAL_VERSION: u16 = 1u16
 
-/// Fixed WAL frame header size in bytes (60 body bytes + 4-byte header CRC32C).
-pub const WAL_HEADER_BYTES: u64 = 64u64
+/// Fixed WAL frame header size in bytes (68 body bytes + 4-byte header CRC32C).
+pub const WAL_HEADER_BYTES: u64 = 72u64
 
 /// File offset record for one WAL frame (enables in-place PAR bitrot healing).
 @derive(Copy, Eq, Show)
@@ -41,7 +41,7 @@ pub linear struct Wal {
     pub write_offset: u64
 }
 
-/// Serializes one WAL frame (64-byte header with header CRC32C + payload bytes) into `out`.
+/// Serializes one WAL frame (72-byte header with header CRC32C + payload bytes) into `out`.
 pub fn encode_wal_frame(group_id: u16, entry: LogEntry, mut out: std.bytes.Bytes) {
     let hdr_start = out.len()
     out.push_u32_le(WAL_MAGIC)
@@ -52,9 +52,10 @@ pub fn encode_wal_frame(group_id: u16, entry: LogEntry, mut out: std.bytes.Bytes
     out.push_u64_le(entry.parent_checksum)
     out.push_u64_le(entry.checksum)
     out.push_u64_le(entry.leader_ts_ms)
+    out.push_u64_le(entry.client_id)
     out.push_u64_le(entry.client_req_id)
     out.push_u32_le(entry.payload.len().to_u32())
-    let hcrc = std.hash.crc32c(out.view_range(hdr_start, hdr_start + 60u64))
+    let hcrc = std.hash.crc32c(out.view_range(hdr_start, hdr_start + 68u64))
     out.push_u32_le(hcrc)
     out.push_bytes(entry.payload.view_of())
 }
@@ -130,7 +131,7 @@ pub fn Wal.close(move w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.close(move fd)?
 }
 
-/// Closes the linear WAL file handle, ignoring close errors (suitable for `errdefer`).
+/// Closes the linear WAL file handle, ignoring close errors (suitable for `defer`).
 pub fn Wal.close_quiet(move w: Wal) needs { std.sys.Fs } {
     let Wal { fd, .. } = move w
     std.sys.Fs.close_quiet(move fd)
@@ -152,7 +153,6 @@ pub fn Wal.recover(mut w: Wal) -> WalRecovery needs { std.sys.Fs } fails { std.s
 
     while pos < file_size {
         if file_size - pos < WAL_HEADER_BYTES {
-            // Incomplete header at EOF: torn write from crash.
             break
         }
         hdr_buf.clear()
@@ -170,19 +170,18 @@ pub fn Wal.recover(mut w: Wal) -> WalRecovery needs { std.sys.Fs } fails { std.s
         let .Some(parent_checksum) = hr.u64_le() else { break }
         let .Some(checksum) = hr.u64_le() else { break }
         let .Some(leader_ts_ms) = hr.u64_le() else { break }
+        let .Some(client_id) = hr.u64_le() else { break }
         let .Some(client_req_id) = hr.u64_le() else { break }
         let .Some(plen_u32) = hr.u32_le() else { break }
         let .Some(stored_hcrc) = hr.u32_le() else { break }
 
-        let calc_hcrc = std.hash.crc32c(hview[0u64..60u64])
+        let calc_hcrc = std.hash.crc32c(hview[0u64..68u64])
         if magic != WAL_MAGIC || version != WAL_VERSION || gid != w.group_id || calc_hcrc != stored_hcrc {
-            // Header itself is torn or uninitialized at EOF.
             break
         }
 
         let plen = plen_u32.to_u64()
         if plen > MAX_FRAME_BYTES || pos + WAL_HEADER_BYTES + plen > file_size {
-            // Payload truncated at EOF: torn write.
             break
         }
 
@@ -204,6 +203,7 @@ pub fn Wal.recover(mut w: Wal) -> WalRecovery needs { std.sys.Fs } fails { std.s
             parent_checksum,
             checksum,
             leader_ts_ms,
+            client_id,
             client_req_id,
             payload,
         }
@@ -212,7 +212,6 @@ pub fn Wal.recover(mut w: Wal) -> WalRecovery needs { std.sys.Fs } fails { std.s
             entries.push(move entry)
             offsets.push(WalOffset { op, offset: pos, payload_len: plen })
         } else {
-            // Header CRC matched (complete frame on disk), payload checksum failed => PAR bitrot!
             corrupted_ops.push(op)
             offsets.push(WalOffset { op, offset: pos, payload_len: plen })
         }

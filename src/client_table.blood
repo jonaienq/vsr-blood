@@ -1,0 +1,248 @@
+namespace aorta_vsr
+
+/// Default bounded capacity for the per-group client session table (power of two).
+pub const DEFAULT_CLIENT_TABLE_CAP: u64 = 1024u64
+
+/// Status of a client's most recent tracked request.
+@derive(Copy, Eq, Show)
+pub enum ClientReqState {
+    Empty,
+    InFlight,
+    Committed,
+}
+
+/// One bounded slot in the VSR §4.1 client session table.
+pub struct ClientSession {
+    pub client_id: u64
+    pub last_req_id: u64
+    pub op: u64
+    pub state: ClientReqState
+    pub last_touched_seq: u64
+    pub reply: Vec<u8>
+}
+
+priv fn empty_session() -> ClientSession {
+    ClientSession {
+        client_id: 0u64,
+        last_req_id: 0u64,
+        op: 0u64,
+        state: ClientReqState.Empty,
+        last_touched_seq: 0u64,
+        reply: [],
+    }
+}
+
+/// Result of checking a client `(client_id, req_id)` against the session table.
+@derive(Eq, Show)
+pub enum ClientCheck {
+    /// Brand-new request (`req_id > last_req_id`, or unknown client): execute normally.
+    NewRequest,
+    /// Duplicate of an in-flight uncommitted op (do not log a second entry).
+    DuplicateInFlight { op: u64 },
+    /// Duplicate of an already-committed op: resend cached reply without re-executing.
+    DuplicateCommitted { op: u64, reply: Vec<u8> },
+    /// Strictly older than the client's latest known request: reject as stale.
+    Stale,
+}
+
+/// Bounded VSR §4.1 client session table guaranteeing at-most-once execution across network
+/// retries and view changes without unbounded memory growth (evicts oldest idle committed
+/// session when full, Never-OOM).
+pub struct ClientTable {
+    priv slots: Vec<ClientSession>
+    priv cap: u64
+    priv seq: u64
+}
+
+/// Creates a bounded `ClientTable` with fixed capacity `>= 8`.
+pub fn ClientTable.new(requested_cap: u64) -> ClientTable {
+    let cap = next_pow2(requested_cap, 8u64)
+    let slots: Vec<ClientSession> = Vec.with_capacity<ClientSession>(cap)
+    for _ in 0u64..cap {
+        slots.push(empty_session())
+    }
+    ClientTable { slots, cap, seq: 0u64 }
+}
+
+/// Fixed slot capacity of the client table.
+pub fn ClientTable.capacity(t: ClientTable) -> u64 {
+    t.cap
+}
+
+/// Finds the slot index holding `client_id`, if present.
+priv fn find_client_slot(t: ClientTable, client_id: u64) -> Option<u64> {
+    if client_id == 0u64 {
+        return .None
+    }
+    for i in 0u64..t.cap {
+        if !(t.slots[i].state is .Empty) && t.slots[i].client_id == client_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Checks whether `(client_id, req_id)` is new, an in-flight duplicate, a committed duplicate,
+/// or stale. Client ID `0` bypasses deduplication (stateless/internal batch callers).
+pub fn ClientTable.check(t: ClientTable, client_id: u64, req_id: u64) -> ClientCheck {
+    if client_id == 0u64 || req_id == 0u64 {
+        return ClientCheck.NewRequest
+    }
+    match find_client_slot(t, client_id) {
+        .None => ClientCheck.NewRequest,
+        .Some(idx) => {
+            let s = t.slots[idx]
+            if req_id < s.last_req_id {
+                ClientCheck.Stale
+            } else if req_id > s.last_req_id {
+                ClientCheck.NewRequest
+            } else {
+                match s.state {
+                    .Committed => ClientCheck.DuplicateCommitted { op: s.op, reply: s.reply.clone() },
+                    .InFlight => ClientCheck.DuplicateInFlight { op: s.op },
+                    .Empty => ClientCheck.NewRequest,
+                }
+            }
+        },
+    }
+}
+
+/// Picks a free slot or evicts the oldest idle committed session (never evicts an in-flight session
+/// if any empty or committed slot exists).
+priv fn alloc_client_slot(t: ClientTable) -> Option<u64> {
+    let oldest_committed: Option<u64> = .None
+    let oldest_seq: u64 = std.u64.MAX
+    for i in 0u64..t.cap {
+        if t.slots[i].state is .Empty {
+            return .Some(i)
+        }
+        if (t.slots[i].state is .Committed) && t.slots[i].last_touched_seq < oldest_seq {
+            oldest_seq = t.slots[i].last_touched_seq
+            oldest_committed = .Some(i)
+        }
+    }
+    oldest_committed
+}
+
+/// Records an in-flight request `(client_id, req_id)` mapped to `op`.
+pub fn ClientTable.record_inflight(
+    mut t: ClientTable,
+    client_id: u64,
+    req_id: u64,
+    op: u64,
+) {
+    if client_id == 0u64 || req_id == 0u64 {
+        return
+    }
+    t.seq += 1u64
+    let seq = t.seq
+    match find_client_slot(t, client_id) {
+        .Some(idx) => {
+            if req_id >= t.slots[idx].last_req_id {
+                let sess = ClientSession {
+                    client_id,
+                    last_req_id: req_id,
+                    op,
+                    state: ClientReqState.InFlight,
+                    last_touched_seq: seq,
+                    reply: [],
+                }
+                let _ = std.mem.replace(mut t.slots[idx], move sess)
+            }
+        },
+        .None => {
+            if alloc_client_slot(t) is .Some(idx) {
+                let sess = ClientSession {
+                    client_id,
+                    last_req_id: req_id,
+                    op,
+                    state: ClientReqState.InFlight,
+                    last_touched_seq: seq,
+                    reply: [],
+                }
+                let _ = std.mem.replace(mut t.slots[idx], move sess)
+            }
+        },
+    }
+}
+
+/// Marks `(client_id, req_id)` at `op` committed and optionally caches `reply`.
+pub fn ClientTable.record_committed(
+    mut t: ClientTable,
+    client_id: u64,
+    req_id: u64,
+    op: u64,
+    move reply: Vec<u8>,
+) {
+    if client_id == 0u64 || req_id == 0u64 {
+        return
+    }
+    t.seq += 1u64
+    let seq = t.seq
+    match find_client_slot(t, client_id) {
+        .Some(idx) => {
+            if req_id >= t.slots[idx].last_req_id {
+                let sess = ClientSession {
+                    client_id,
+                    last_req_id: req_id,
+                    op,
+                    state: ClientReqState.Committed,
+                    last_touched_seq: seq,
+                    reply: move reply,
+                }
+                let _ = std.mem.replace(mut t.slots[idx], move sess)
+            }
+        },
+        .None => {
+            if alloc_client_slot(t) is .Some(idx) {
+                let sess = ClientSession {
+                    client_id,
+                    last_req_id: req_id,
+                    op,
+                    state: ClientReqState.Committed,
+                    last_touched_seq: seq,
+                    reply: move reply,
+                }
+                let _ = std.mem.replace(mut t.slots[idx], move sess)
+            }
+        },
+    }
+}
+
+/// Updates the cached reply bytes for an already-committed `(client_id, req_id)`.
+pub fn ClientTable.cache_reply(
+    mut t: ClientTable,
+    client_id: u64,
+    req_id: u64,
+    move reply: Vec<u8>,
+) -> bool {
+    if client_id == 0u64 || req_id == 0u64 {
+        return false
+    }
+    if find_client_slot(t, client_id) is .Some(idx) {
+        if t.slots[idx].last_req_id == req_id && (t.slots[idx].state is .Committed) {
+            t.slots[idx].reply = move reply
+            return true
+        }
+    }
+    false
+}
+
+/// Drops uncommitted `InFlight` entries above `keep_op` (called when truncating an uncommitted
+/// suffix during view change or runaway-view rejoin, while keeping committed sessions intact!).
+pub fn ClientTable.drop_inflight_above(mut t: ClientTable, keep_op: u64) {
+    for i in 0u64..t.cap {
+        if (t.slots[i].state is .InFlight) && t.slots[i].op > keep_op {
+            let _ = std.mem.replace(mut t.slots[i], empty_session())
+        }
+    }
+}
+
+/// Clears all client sessions (called only on volatile wipe / full reset).
+pub fn ClientTable.clear(mut t: ClientTable) {
+    for i in 0u64..t.cap {
+        if !(t.slots[i].state is .Empty) {
+            let _ = std.mem.replace(mut t.slots[i], empty_session())
+        }
+    }
+}

@@ -65,6 +65,46 @@ pub fn MultiVsr.propose_key(
     (gid, op)
 }
 
+/// Proposes a client-session-tracked single-key write routed through `ClusterRouter`.
+pub fn MultiVsr.propose_client_key(
+    mut m: MultiVsr,
+    key: [u8],
+    client_id: u64,
+    client_req_id: u64,
+    move payload: Vec<u8>,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> (u16, ProposeOutcome) fails { ProposeError } {
+    let gid = m.router.group_for_key(key)
+    let kh = std.hash.wyhash(key, 0x9e37_79b9_7f4a_7c15u64)
+    let keys: [u64; 1] = [kh]
+    let outcome = m.groups[gid.to_u64()].propose_client(
+        client_id,
+        client_req_id,
+        move payload,
+        keys,
+        now_ms,
+        mut effects,
+    )?
+    (gid, move outcome)
+}
+
+/// Caches a client reply for `(client_id, req_id)` on `group_id`.
+pub fn MultiVsr.cache_client_reply(
+    mut m: MultiVsr,
+    group_id: u16,
+    client_id: u64,
+    req_id: u64,
+    move reply: Vec<u8>,
+) -> bool {
+    let idx = group_id.to_u64()
+    if idx < m.groups.len() {
+        m.groups[idx].cache_client_reply(client_id, req_id, move reply)
+    } else {
+        false
+    }
+}
+
 /// Routes an inbound protocol message to its owning group's `Replica`.
 pub fn MultiVsr.on_message(
     mut m: MultiVsr,
@@ -81,6 +121,10 @@ pub fn MultiVsr.on_message(
         Message.StartViewChange { group_id, .. } => group_id,
         Message.DoViewChange { group_id, .. } => group_id,
         Message.StartView { group_id, .. } => group_id,
+        Message.GetState { group_id, .. } => group_id,
+        Message.NewState { group_id, .. } => group_id,
+        Message.Recovery { group_id, .. } => group_id,
+        Message.RecoveryResponse { group_id, .. } => group_id,
     }
     let idx = gid.to_u64()
     if idx < m.groups.len() {

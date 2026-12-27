@@ -8,6 +8,7 @@ pub struct RingSlot {
     pub parent_checksum: u64
     pub checksum: u64
     pub leader_ts_ms: u64
+    pub client_id: u64
     pub client_req_id: u64
     pub durable_local: bool
     pub prepare_ok_mask: u64
@@ -23,6 +24,7 @@ priv fn empty_ring_slot() -> RingSlot {
         parent_checksum: 0u64,
         checksum: 0u64,
         leader_ts_ms: 0u64,
+        client_id: 0u64,
         client_req_id: 0u64,
         durable_local: false,
         prepare_ok_mask: 0u64,
@@ -79,7 +81,6 @@ pub fn PrepareRing.can_accept(r: PrepareRing, op: u64, commit_op: u64) -> bool {
     if slot.op == op {
         return true
     }
-    // Only safe to recycle a slot belonging to an older already-committed op.
     slot.op <= commit_op && slot.state is .Committed
 }
 
@@ -112,6 +113,7 @@ pub fn PrepareRing.clone_entry(r: PrepareRing, op: u64) -> Option<LogEntry> {
         parent_checksum: s.parent_checksum,
         checksum: s.checksum,
         leader_ts_ms: s.leader_ts_ms,
+        client_id: s.client_id,
         client_req_id: s.client_req_id,
         payload: s.payload.clone(),
     })
@@ -132,6 +134,7 @@ pub fn PrepareRing.put_prepared(
         parent_checksum: entry.parent_checksum,
         checksum: entry.checksum,
         leader_ts_ms: entry.leader_ts_ms,
+        client_id: entry.client_id,
         client_req_id: entry.client_req_id,
         durable_local,
         prepare_ok_mask: initial_ack_mask,
@@ -166,7 +169,7 @@ pub fn PrepareRing.record_ack(
     std.u64.popcount(r.slots[idx].prepare_ok_mask)
 }
 
-/// Marks a slot durable locally and optionally sets `self_id`'s ack bit, returning updated ack count.
+/// Marks a slot durable locally and sets `self_id`'s ack bit, returning updated ack count.
 pub fn PrepareRing.mark_durable(mut r: PrepareRing, op: u64, self_id: u8) -> u64 {
     if op == 0u64 {
         return 0u64
@@ -215,7 +218,7 @@ pub fn PrepareRing.is_corrupted(r: PrepareRing, op: u64) -> bool {
     r.slots[idx].op == op && (r.slots[idx].state is .Corrupted)
 }
 
-/// Clears uncommitted slots strictly above `keep_op` (used during view-change suffix reconciliation).
+/// Clears all slots strictly above `keep_op` (used during view-change suffix reconciliation).
 pub fn PrepareRing.truncate_above(mut r: PrepareRing, keep_op: u64) {
     for i in 0u64..r.cap {
         if !(r.slots[i].state is .Empty) && r.slots[i].op > keep_op {
@@ -224,7 +227,54 @@ pub fn PrepareRing.truncate_above(mut r: PrepareRing, keep_op: u64) {
     }
 }
 
-/// Collects up to `max_entries` contiguous entries ending at `high_op` (for DoViewChange/StartView).
+/// Clears all slots at or below `compact_op` (logical log GC after checkpoint).
+pub fn PrepareRing.compact_through(mut r: PrepareRing, compact_op: u64) {
+    for i in 0u64..r.cap {
+        if !(r.slots[i].state is .Empty) && r.slots[i].op <= compact_op {
+            let _ = std.mem.replace(mut r.slots[i], empty_ring_slot())
+        }
+    }
+}
+
+/// Clears every slot in the ring (used when installing a full checkpoint or volatile reboot).
+pub fn PrepareRing.clear_all(mut r: PrepareRing) {
+    for i in 0u64..r.cap {
+        if !(r.slots[i].state is .Empty) {
+            let _ = std.mem.replace(mut r.slots[i], empty_ring_slot())
+        }
+    }
+}
+
+/// Collects up to `max_entries` contiguous entries in `[from_op, high_op]`.
+pub fn PrepareRing.collect_range(
+    r: PrepareRing,
+    from_op: u64,
+    high_op: u64,
+    max_entries: u64,
+) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    if high_op == 0u64 || max_entries == 0u64 {
+        return out
+    }
+    let start = if from_op == 0u64 { 1u64 } else { from_op }
+    if start > high_op {
+        return out
+    }
+    let cur = start
+    let taken: u64 = 0u64
+    while cur <= high_op && taken < max_entries {
+        if r.clone_entry(cur) is .Some(entry) {
+            out.push(move entry)
+            taken += 1u64
+        } else {
+            break
+        }
+        cur += 1u64
+    }
+    out
+}
+
+/// Collects up to `max_entries` trailing entries ending at `high_op` (for DoViewChange/StartView).
 pub fn PrepareRing.collect_tail(
     r: PrepareRing,
     from_op: u64,

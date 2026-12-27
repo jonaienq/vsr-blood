@@ -25,7 +25,7 @@ jobs:
           "$HOME/.local/blood/blood" --version
       - name: Check, lint, and deterministic simulation tests
         run: |
-          blood check
+          blood check --all-errors
           blood lint
-          blood test
+          blood test --guard
           blood test --release --seeds 0:64

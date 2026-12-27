@@ -1,0 +1,704 @@
+namespace aorta_vsr
+
+// Consolidated VSR protocol edge-case and formal-safety regression suite incorporating
+// scenarios from TigerBeetle (`src/vsr/replica_test.zig`), `penberg/vsr-rs` (`tests/cluster.rs`),
+// `Vanlightly/vsr-tlaplus` (all 8 VSR-Revisited paper defects), and `open-rsm/vr`.
+
+priv fn build_test_chain(group_id: u16, view: u64, count: u64) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)
+    let parent: u64 = 0u64
+    for i in 1u64..=count {
+        let payload = std.bytes.of_str("op:$i")
+        let ck = compute_entry_checksum(group_id, i, view, parent, 100u64 + i, 10u64, i, payload.view_of())
+        out.push(LogEntry {
+            op: i,
+            view,
+            parent_checksum: parent,
+            checksum: ck,
+            leader_ts_ms: 100u64 + i,
+            client_id: 10u64,
+            client_req_id: i,
+            payload: move payload,
+        })
+        parent = ck
+    }
+    out
+}
+
+test "proto_idle_cluster_stays_stable_at_view_zero" {
+    let sim = SimCluster.new(11u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim.run_steps(100u64, 20u64)
+
+    assert sim.verify_invariants()
+    for i in 0u64..3u64 {
+        assert sim.replicas[i].status is .Normal
+        assert sim.replicas[i].view == 0u64
+        assert sim.replicas[i].commit_op == 0u64
+    }
+    assert sim.replicas[0u64].is_primary()
+    assert sim.replicas[0u64].check_read(1u64, sim.now_ms) is .Allowed
+}
+
+test "proto_duplicate_prepare_ok_does_not_form_quorum" {
+    // RF=5 requires quorum = 3 (self + 2 DISTINCT backups).
+    let p = Replica.new(Config {
+        group_id: 0u16,
+        replica_id: 0u8,
+        cluster_size: 5u8,
+        commit_mode: CommitMode.QuorumRam,
+    })
+    let eff: Vec<Effect> = []
+    let kh: [u64; 1] = [1u64]
+    let op = p.propose(std.bytes.of_str("SET k 1"), kh, 1u64, 100u64, mut eff)?
+    assert op == 1u64
+    let ck = p.last_prepared_checksum
+
+    // Send 3 duplicate PrepareOk messages all from backup 1 -> must NOT reach quorum 3!
+    for t in 1u64..=3u64 {
+        let e: Vec<Effect> = []
+        p.on_message(
+            Message.PrepareOk { group_id: 0u16, view: 0u64, op: 1u64, from: 1u8, checksum: ck },
+            100u64 + t,
+            mut e,
+        )
+        assert p.commit_op == 0u64
+    }
+
+    // One distinct PrepareOk from backup 2 completes quorum {0, 1, 2} and commits!
+    let e2: Vec<Effect> = []
+    p.on_message(
+        Message.PrepareOk { group_id: 0u16, view: 0u64, op: 1u64, from: 2u8, checksum: ck },
+        110u64,
+        mut e2,
+    )
+    assert p.commit_op == 1u64
+}
+
+test "proto_prepare_ok_commits_entire_contiguous_prefix" {
+    let p = Replica.new(Config {
+        group_id: 0u16,
+        replica_id: 0u8,
+        cluster_size: 3u8,
+        commit_mode: CommitMode.QuorumRam,
+    })
+    let kh: [u64; 1] = [7u64]
+    let e: Vec<Effect> = []
+    let _ = p.propose(std.bytes.of_str("op1"), kh, 1u64, 10u64, mut e)?
+    let ck1 = p.last_prepared_checksum
+    let _ = p.propose(std.bytes.of_str("op2"), kh, 2u64, 11u64, mut e)?
+    let ck2 = p.last_prepared_checksum
+    let _ = p.propose(std.bytes.of_str("op3"), kh, 3u64, 12u64, mut e)?
+    let ck3 = p.last_prepared_checksum
+
+    // Ack op 3 first -> cannot skip ops 1 & 2.
+    e.clear()
+    p.on_message(Message.PrepareOk { group_id: 0u16, view: 0u64, op: 3u64, from: 1u8, checksum: ck3 }, 15u64, mut e)
+    assert p.commit_op == 0u64
+
+    // Ack op 1 -> commits op 1 only (op 2 still unacked).
+    e.clear()
+    p.on_message(Message.PrepareOk { group_id: 0u16, view: 0u64, op: 1u64, from: 1u8, checksum: ck1 }, 16u64, mut e)
+    assert p.commit_op == 1u64
+
+    // Ack op 2 -> commits BOTH op 2 and op 3 contiguously in one step!
+    e.clear()
+    p.on_message(Message.PrepareOk { group_id: 0u16, view: 0u64, op: 2u64, from: 2u8, checksum: ck2 }, 17u64, mut e)
+    assert p.commit_op == 3u64
+}
+
+test "proto_client_dedup_cached_reply_stale_and_across_view_change" {
+    let sim = SimCluster.new(22u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim.run_steps(15u64, 10u64)
+
+    let kh: [u64; 1] = [500u64]
+    // First submission for (client 77, req 1) proposes op 1.
+    let r1 = sim.propose_client_on(0u8, 77u64, 1u64, std.bytes.of_str("INCR counter"), kh)
+    assert r1 == .Ok(ProposeOutcome.Proposed { op: 1u64 })
+
+    // Immediate retry before commit returns InFlight without creating op 2!
+    let r2 = sim.propose_client_on(0u8, 77u64, 1u64, std.bytes.of_str("INCR counter"), kh)
+    assert r2 == .Ok(ProposeOutcome.InFlight { op: 1u64 })
+    assert sim.replicas[0u64].op == 1u64
+
+    // Settle commit and cache state-machine reply "+1\r\n".
+    sim.run_steps(15u64, 10u64)
+    assert sim.replicas[0u64].commit_op == 1u64
+    assert sim.cache_reply_on(0u8, 77u64, 1u64, std.bytes.of_str(":1\r\n"))
+
+    // Retry after commit returns CachedReply with exact bytes and does NOT advance op!
+    let r3 = sim.propose_client_on(0u8, 77u64, 1u64, std.bytes.of_str("INCR counter"), kh)
+    assert r3 == .Ok(ProposeOutcome.CachedReply { op: 1u64, reply: std.bytes.of_str(":1\r\n") })
+    assert sim.replicas[0u64].op == 1u64
+
+    // Next req_id = 2 succeeds; then stale req_id = 1 fails with StaleRequest!
+    let r4 = sim.propose_client_on(0u8, 77u64, 2u64, std.bytes.of_str("INCR counter"), kh)
+    assert r4 == .Ok(ProposeOutcome.Proposed { op: 2u64 })
+    sim.run_steps(15u64, 10u64)
+    let r_stale = sim.propose_client_on(0u8, 77u64, 1u64, std.bytes.of_str("INCR counter"), kh)
+    assert r_stale == .Err(ProposeError.StaleRequest)
+
+    // Fail over primary 0 -> new primary (node 1 or 2) MUST STILL deduplicate (77, 2)!
+    sim.set_crashed(0u8, true)
+    sim.run_steps(60u64, 15u64)
+    let .Some(new_p) = sim.find_primary() else {
+        assert false
+        return
+    }
+    assert new_p != 0u8
+    let retry_after_vc = sim.propose_client_on(new_p, 77u64, 2u64, std.bytes.of_str("INCR counter"), kh)
+    assert retry_after_vc is .Ok(.CachedReply { op: 2u64, .. })
+    assert sim.replicas[new_p.to_u64()].op == 2u64
+    assert sim.verify_invariants()
+}
+
+test "proto_asymmetric_send_only_primary_proactively_abdicates" {
+    // TigerBeetle `replica_test.zig:450`: primary can send to backups, but backups cannot send to primary!
+    let sim = SimCluster.new(33u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim.run_steps(15u64, 10u64)
+
+    let kh: [u64; 1] = [1u64]
+    assert sim.propose_on(0u8, std.bytes.of_str("pre"), kh, 1u64) is .Ok(_)
+    sim.run_steps(15u64, 10u64)
+    assert sim.is_converged(1u64)
+
+    // Cut inbound links to primary 0 (`1 -> 0` and `2 -> 0` DOWN), while `0 -> 1`, `0 -> 2`, `1 <-> 2` stay UP!
+    sim.set_link(1u8, 0u8, false)
+    sim.set_link(2u8, 0u8, false)
+
+    // Advance simulation: primary 0 MUST abdicate (stop heartbeating), allowing {1, 2} to elect a new primary!
+    sim.run_steps(100u64, 15u64)
+
+    assert !sim.replicas[0u64].is_primary()
+    let new_p: u8 = if sim.replicas[1u64].is_primary() {
+        1u8
+    } else if sim.replicas[2u64].is_primary() {
+        2u8
+    } else {
+        255u8
+    }
+    assert new_p == 1u8 || new_p == 2u8
+
+    // New primary commits writes cleanly even while send-only partition on old primary 0 persists!
+    for i in 2u64..=6u64 {
+        assert sim.propose_on(new_p, std.bytes.of_str("post:$i"), kh, i) is .Ok(_)
+        sim.run_steps(5u64, 10u64)
+    }
+    sim.run_steps(20u64, 10u64)
+    assert sim.replicas[new_p.to_u64()].commit_op == 6u64
+
+    // Heal links -> ex-primary 0 rejoins and converges to op 6!
+    sim.heal_all_links()
+    sim.run_steps(60u64, 15u64)
+    assert sim.is_converged(6u64)
+}
+
+test "proto_asymmetric_receive_only_primary_and_backup_partitions" {
+    // Part A: Receive-only primary (`0 -> 1, 2` DOWN, `1, 2 -> 0` UP) -> {1, 2} elect new primary!
+    let sim = SimCluster.new(44u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim.run_steps(15u64, 10u64)
+    sim.set_link(0u8, 1u8, false)
+    sim.set_link(0u8, 2u8, false)
+    sim.run_steps(80u64, 15u64)
+
+    let new_p: u8 = if sim.replicas[1u64].is_primary() { 1u8 } else if sim.replicas[2u64].is_primary() { 2u8 } else { 255u8 }
+    assert new_p == 1u8 || new_p == 2u8
+    let kh: [u64; 1] = [10u64]
+    assert sim.propose_on(new_p, std.bytes.of_str("recv-only-p"), kh, 1u64) is .Ok(_)
+    sim.run_steps(20u64, 10u64)
+    assert sim.replicas[new_p.to_u64()].commit_op == 1u64
+    sim.heal_all_links()
+    sim.run_steps(60u64, 15u64)
+    assert sim.is_converged(1u64)
+
+    // Part B: Send-only backup (`0, 1 -> 2` DOWN, `2 -> 0, 1` UP) -> majority {0, 1} stays live!
+    let sim2 = SimCluster.new(45u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim2.run_steps(15u64, 10u64)
+    sim2.set_link(0u8, 2u8, false)
+    sim2.set_link(1u8, 2u8, false)
+    for i in 1u64..=5u64 {
+        assert sim2.propose_on(0u8, std.bytes.of_str("so-b:$i"), kh, i) is .Ok(_)
+        sim2.run_steps(6u64, 10u64)
+    }
+    sim2.run_steps(60u64, 15u64)
+    // Healthy primary 0 MUST stay primary despite backup 2 timing out and sending SVCs!
+    assert sim2.replicas[0u64].is_primary()
+    assert sim2.replicas[0u64].commit_op == 5u64
+    assert sim2.replicas[1u64].commit_op == 5u64
+    sim2.heal_all_links()
+    sim2.run_steps(60u64, 15u64)
+    assert sim2.is_converged(5u64)
+
+    // Part C: Receive-only backup (`2 -> 0, 1` DOWN, `0, 1 -> 2` UP) -> majority commits AND backup 2 follows!
+    let sim3 = SimCluster.new(46u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim3.run_steps(15u64, 10u64)
+    sim3.set_link(2u8, 0u8, false)
+    sim3.set_link(2u8, 1u8, false)
+    for i in 1u64..=5u64 {
+        assert sim3.propose_on(0u8, std.bytes.of_str("ro-b:$i"), kh, i) is .Ok(_)
+        sim3.run_steps(6u64, 10u64)
+    }
+    sim3.run_steps(30u64, 10u64)
+    assert sim3.is_converged(5u64)
+}
+
+test "proto_vanlightly_1_2_get_state_preserves_uncommitted_log_and_view" {
+    // Vanlightly Defects #1 & #2: higher-view Prepare / GetState MUST NOT eagerly truncate log or jump view/log_view!
+    let r = Replica.new(Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 })
+    let chain = build_test_chain(0u16, 0u64, 2u64)
+    let eff: Vec<Effect> = []
+    r.on_message(Message.Prepare { group_id: 0u16, view: 0u64, from: 0u8, commit_op: 0u64, entry: chain[0u64].clone() }, 10u64, mut eff)
+    r.on_message(Message.Prepare { group_id: 0u16, view: 0u64, from: 0u8, commit_op: 0u64, entry: chain[1u64].clone() }, 11u64, mut eff)
+    assert r.op == 2u64
+    assert r.view == 0u64
+    assert r.log_view == 0u64
+
+    // Deliver a Prepare from a higher view 3 -> emits GetState, keeps local uncommitted log & view 0 intact!
+    let v3_chain = build_test_chain(0u16, 3u64, 1u64)
+    eff.clear()
+    r.on_message(Message.Prepare { group_id: 0u16, view: 3u64, from: 0u8, commit_op: 0u64, entry: v3_chain[0u64].clone() }, 20u64, mut eff)
+
+    let sent_get_state = for e in eff {
+        if e is Effect.Send { msg: Message.GetState { view: 0u64, from_op: 0u64, .. }, .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    assert sent_get_state
+    assert r.view == 0u64
+    assert r.log_view == 0u64
+    assert r.op == 2u64
+    assert r.ring.clone_entry(2u64) is .Some(_)
+}
+
+test "proto_vanlightly_3_stale_same_view_new_state_rejected" {
+    // Vanlightly Defect #3: delayed same-view NewState cannot roll back op or commit_op!
+    let r = Replica.new(Config { group_id: 0u16, replica_id: 1u8, cluster_size: 3u8 })
+    let chain = build_test_chain(0u16, 0u64, 3u64)
+    let eff: Vec<Effect> = []
+    for i in 0u64..3u64 {
+        r.on_message(Message.Prepare { group_id: 0u16, view: 0u64, from: 0u8, commit_op: 2u64, entry: chain[i].clone() }, 10u64 + i, mut eff)
+    }
+    assert r.op == 3u64
+    assert r.commit_op == 2u64
+
+    // Deliver stale same-view NewState claiming op=1, commit_op=1 -> must be rejected!
+    eff.clear()
+    r.on_message(
+        Message.NewState {
+            group_id: 0u16,
+            view: 0u64,
+            from: 0u8,
+            op: 1u64,
+            commit_op: 1u64,
+            checkpoint_op: 0u64,
+            checkpoint_view: 0u64,
+            checkpoint_checksum: 0u64,
+            entries: [chain[0u64].clone()],
+        },
+        20u64,
+        mut eff,
+    )
+    assert r.op == 3u64
+    assert r.commit_op == 2u64
+    assert r.ring.clone_entry(3u64) is .Some(_)
+}
+
+test "proto_vanlightly_4_duplicate_same_view_start_view_cannot_rollback" {
+    // Vanlightly Defect #4: duplicate/delayed StartView for same view must NOT roll back a Normal replica!
+    let r = Replica.new(Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 })
+    let chain = build_test_chain(0u16, 1u64, 4u64)
+    let eff: Vec<Effect> = []
+    r.on_message(
+        Message.StartView {
+            group_id: 0u16,
+            new_view: 1u64,
+            op: 4u64,
+            commit_op: 3u64,
+            from: 1u8,
+            entries: chain.clone(),
+        },
+        50u64,
+        mut eff,
+    )
+    assert r.view == 1u64
+    assert r.op == 4u64
+    assert r.commit_op == 3u64
+
+    // Delayed earlier StartView for view 1 with op=2, commit_op=1 -> must NOT roll back op 4 or commit 3!
+    eff.clear()
+    r.on_message(
+        Message.StartView {
+            group_id: 0u16,
+            new_view: 1u64,
+            op: 2u64,
+            commit_op: 1u64,
+            from: 1u8,
+            entries: [chain[0u64].clone(), chain[1u64].clone()],
+        },
+        60u64,
+        mut eff,
+    )
+    assert r.view == 1u64
+    assert r.op == 4u64
+    assert r.commit_op == 3u64
+    assert r.ring.clone_entry(4u64) is .Some(_)
+}
+
+test "proto_vanlightly_5_volatile_recovery_enforces_disk_view_floor" {
+    // Vanlightly Defect #5: PersistView emitted before DoViewChange, and rebooted replica rejects recovery
+    // into any view strictly below its persisted `disk_view`!
+    let b = Replica.new(Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 })
+    let eff: Vec<Effect> = []
+    // Trigger ViewChange(1) and deliver SVC from node 1 so node 2 sends DoViewChange(1).
+    b.on_message(Message.StartViewChange { group_id: 0u16, new_view: 1u64, from: 1u8, alive_mask: 6u64 }, 300u64, mut eff)
+    assert b.disk_view == 1u64
+    let persist_idx: i64 = -1i64
+    let dvc_idx: i64 = -1i64
+    for i in 0u64..eff.len() {
+        if (eff[i] is Effect.PersistView { view: 1u64, .. }) && persist_idx < 0i64 {
+            persist_idx = i.to_i64()
+        }
+        if (eff[i] is Effect.Send { msg: Message.DoViewChange { new_view: 1u64, .. }, .. }) && dvc_idx < 0i64 {
+            dvc_idx = i.to_i64()
+        }
+    }
+    assert persist_idx >= 0i64
+    assert dvc_idx > persist_idx
+
+    // Now reboot replica 2 with persisted `min_disk_view = 2`!
+    let rec_eff: Vec<Effect> = []
+    let rec = Replica.recover(
+        Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 },
+        2u64,
+        999u64,
+        500u64,
+        mut rec_eff,
+    )
+    assert rec.status is .Recovering
+    assert rec.disk_view == 2u64
+
+    // Feed quorum of RecoveryResponses from STALE view 1 -> MUST be rejected!
+    rec_eff.clear()
+    rec.on_message(
+        Message.RecoveryResponse {
+            group_id: 0u16, view: 1u64, nonce: 999u64, from: 1u8, is_primary: true,
+            op: 0u64, commit_op: 0u64, checkpoint_op: 0u64, checkpoint_view: 0u64, checkpoint_checksum: 0u64, entries: [],
+        },
+        510u64,
+        mut rec_eff,
+    )
+    rec.on_message(
+        Message.RecoveryResponse {
+            group_id: 0u16, view: 1u64, nonce: 999u64, from: 0u8, is_primary: false,
+            op: 0u64, commit_op: 0u64, checkpoint_op: 0u64, checkpoint_view: 0u64, checkpoint_checksum: 0u64, entries: [],
+        },
+        511u64,
+        mut rec_eff,
+    )
+    assert rec.status is .Recovering
+
+    // Feed quorum of RecoveryResponses from valid view 3 (primary = node 0) -> completes recovery!
+    let v3_chain = build_test_chain(0u16, 3u64, 2u64)
+    rec.on_message(
+        Message.RecoveryResponse {
+            group_id: 0u16, view: 3u64, nonce: 999u64, from: 0u8, is_primary: true,
+            op: 2u64, commit_op: 2u64, checkpoint_op: 0u64, checkpoint_view: 0u64, checkpoint_checksum: 0u64,
+            entries: v3_chain,
+        },
+        520u64,
+        mut rec_eff,
+    )
+    rec.on_message(
+        Message.RecoveryResponse {
+            group_id: 0u16, view: 3u64, nonce: 999u64, from: 1u8, is_primary: false,
+            op: 0u64, commit_op: 0u64, checkpoint_op: 0u64, checkpoint_view: 0u64, checkpoint_checksum: 0u64, entries: [],
+        },
+        521u64,
+        mut rec_eff,
+    )
+    assert rec.status is .Normal
+    assert rec.view == 3u64
+    assert rec.disk_view == 3u64
+    assert rec.commit_op == 2u64
+}
+
+test "proto_vanlightly_7_checkpoint_compaction_sync_without_view_jump" {
+    // Part A: Unit check — install_checkpoint MUST NOT jump r.view / r.log_view, and rejects < cp_view!
+    let b = Replica.new(Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 })
+    let eff: Vec<Effect> = []
+    b.install_checkpoint(20u64, 3u64, 0xabcd_1234u64, 100u64, mut eff)
+    assert b.checkpoint_op == 20u64
+    assert b.checkpoint_view == 3u64
+    assert b.commit_op == 20u64
+    assert b.view == 0u64
+    assert b.log_view == 0u64
+
+    // Stale StartView from view 2 (< checkpoint_view 3) MUST be rejected!
+    eff.clear()
+    b.on_message(
+        Message.StartView { group_id: 0u16, new_view: 2u64, op: 25u64, commit_op: 25u64, from: 2u8, entries: [] },
+        110u64,
+        mut eff,
+    )
+    assert b.view == 0u64
+
+    // Part B: End-to-end cluster checkpoint compaction past `ring_cap = 16` + lagging backup state sync!
+    let cfg = Config {
+        group_id: 0u16,
+        replica_id: 0u8,
+        cluster_size: 3u8,
+        commit_mode: CommitMode.QuorumRam,
+        ring_cap: 16u64,
+    }
+    let sim = SimCluster.new_with_config(77u64, cfg, FaultConfig {})
+    sim.run_steps(15u64, 10u64)
+
+    // Isolate backup 2 while {0, 1} commit 24 ops (> ring_cap 16!) and checkpoint at op 20.
+    sim.isolate_node(2u8)
+    let kh: [u64; 1] = [1u64]
+    for i in 1u64..=20u64 {
+        assert sim.propose_on(0u8, std.bytes.of_str("cp:$i"), kh, i) is .Ok(_)
+        sim.run_steps(4u64, 5u64)
+    }
+    sim.run_steps(15u64, 10u64)
+    assert sim.replicas[0u64].commit_op == 20u64
+    assert sim.checkpoint_on(0u8, 20u64)
+    assert sim.checkpoint_on(1u8, 20u64)
+    assert sim.replicas[0u64].ring.clone_entry(1u64) is .None
+
+    // Commit 4 post-checkpoint ops (21..24).
+    for i in 21u64..=24u64 {
+        assert sim.propose_on(0u8, std.bytes.of_str("postcp:$i"), kh, i) is .Ok(_)
+        sim.run_steps(4u64, 5u64)
+    }
+    sim.run_steps(15u64, 10u64)
+    assert sim.replicas[0u64].commit_op == 24u64
+    assert sim.replicas[2u64].commit_op == 0u64
+
+    // Reconnect lagging backup 2 -> syncs checkpoint 20 + delta 21..24 and converges byte-for-byte!
+    sim.heal_all_links()
+    sim.run_steps(80u64, 15u64)
+    assert sim.is_converged(24u64)
+    assert sim.replicas[2u64].checkpoint_op == 20u64
+}
+
+test "proto_vanlightly_8_start_view_acks_already_committed_op" {
+    // Vanlightly Defect #8 & TigerBeetle `replica_test.zig:735`:
+    // Backup already committed op 3 (`r.commit_op == 3, r.op == 3`), while new primary's StartView
+    // has `msg.commit_op == 2, op == 3` -> backup MUST STILL emit PrepareOk(op=3) so new primary commits!
+    let b = Replica.new(Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 })
+    let chain = build_test_chain(0u16, 0u64, 3u64)
+    let eff: Vec<Effect> = []
+    for i in 0u64..3u64 {
+        b.on_message(Message.Prepare { group_id: 0u16, view: 0u64, from: 0u8, commit_op: 3u64, entry: chain[i].clone() }, 10u64 + i, mut eff)
+    }
+    assert b.op == 3u64
+    assert b.commit_op == 3u64
+
+    // New primary (node 1) takes over at view 1 knowing `commit_op == 2, op == 3`.
+    eff.clear()
+    b.on_message(
+        Message.StartView {
+            group_id: 0u16,
+            new_view: 1u64,
+            op: 3u64,
+            commit_op: 2u64,
+            from: 1u8,
+            entries: chain,
+        },
+        300u64,
+        mut eff,
+    )
+    let acked_op3 = for e in eff {
+        if e is Effect.Send { to: 1u8, msg: Message.PrepareOk { view: 1u64, op: 3u64, from: 2u8, .. } } {
+            break true
+        }
+    } else {
+        false
+    }
+    assert acked_op3
+}
+
+test "proto_reordered_prepare_during_state_transfer" {
+    // `penberg/vsr-rs:195`: lagging backup receives out-of-order Prepare(5) before NewState(1..4) arrives.
+    let b = Replica.new(Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 })
+    let chain = build_test_chain(0u16, 0u64, 5u64)
+    let eff: Vec<Effect> = []
+
+    // Backup has ops 1..2, then receives out-of-order Prepare(op=5) -> buffers op 5!
+    b.on_message(Message.Prepare { group_id: 0u16, view: 0u64, from: 0u8, commit_op: 2u64, entry: chain[0u64].clone() }, 10u64, mut eff)
+    b.on_message(Message.Prepare { group_id: 0u16, view: 0u64, from: 0u8, commit_op: 2u64, entry: chain[1u64].clone() }, 11u64, mut eff)
+    b.on_message(Message.Prepare { group_id: 0u16, view: 0u64, from: 0u8, commit_op: 2u64, entry: chain[4u64].clone() }, 12u64, mut eff)
+    assert b.op == 2u64
+    assert b.max_buffered_op == 5u64
+
+    // NewState delivers ops 3..4 (commit_op = 4), followed by Commit(5) + Prepare(5) re-link -> converges to 5!
+    eff.clear()
+    b.on_message(
+        Message.NewState {
+            group_id: 0u16,
+            view: 0u64,
+            from: 0u8,
+            op: 5u64,
+            commit_op: 4u64,
+            checkpoint_op: 0u64,
+            checkpoint_view: 0u64,
+            checkpoint_checksum: 0u64,
+            entries: [chain[2u64].clone(), chain[3u64].clone()],
+        },
+        20u64,
+        mut eff,
+    )
+    assert b.op == 5u64
+    assert b.commit_op == 4u64
+    b.on_message(Message.Commit { group_id: 0u16, view: 0u64, commit_op: 5u64, from: 0u8, alive_mask: 7u64 }, 25u64, mut eff)
+    assert b.commit_op == 5u64
+}
+
+test "proto_view_change_exponential_backoff" {
+    // `penberg/vsr-rs:538`: repeated stalled view changes back off 1x -> 2x -> 4x -> 8x and reset on Normal.
+    let cfg = Config {
+        group_id: 0u16,
+        replica_id: 1u8,
+        cluster_size: 3u8,
+        election_timeout_ms: 200u64,
+        lease_ms: 100u64,
+    }
+    let r = Replica.new(cfg)
+    let eff: Vec<Effect> = []
+
+    // t=200: enters ViewChange(1) with shift=0 (next timeout = 200ms -> t=400).
+    r.on_tick(200u64, mut eff)
+    assert r.status is .ViewChange
+    assert r.view == 1u64
+    assert r.vc_backoff_shift == 0u64
+
+    // t=399: still view 1; t=400: advances to view 2 with shift=1 (next timeout = 400ms -> t=800).
+    r.on_tick(399u64, mut eff)
+    assert r.view == 1u64
+    r.on_tick(400u64, mut eff)
+    assert r.view == 2u64
+    assert r.vc_backoff_shift == 1u64
+
+    // t=799: still view 2 (proves 2x backoff!); t=800: advances to view 3 with shift=2 (timeout = 800ms).
+    r.on_tick(799u64, mut eff)
+    assert r.view == 2u64
+    r.on_tick(800u64, mut eff)
+    assert r.view == 3u64
+    assert r.vc_backoff_shift == 2u64
+
+    // Entering Normal via StartView resets vc_backoff_shift back to 0!
+    r.on_message(
+        Message.StartView { group_id: 0u16, new_view: 3u64, op: 0u64, commit_op: 0u64, from: 0u8, entries: [] },
+        810u64,
+        mut eff,
+    )
+    assert r.status is .Normal
+    assert r.vc_backoff_shift == 0u64
+}
+
+test "proto_recovering_ignores_start_view_and_3of3_corrupt_stalls_safely" {
+    // TigerBeetle `replica_test.zig:94, 251`:
+    // 1. Recovering replica ignores StartView.
+    let rec = Replica.new(Config { group_id: 0u16, replica_id: 2u8, cluster_size: 3u8 })
+    let eff: Vec<Effect> = []
+    rec.on_storage_corrupt(1u64, mut eff)
+    assert rec.status is .Recovering
+    rec.on_message(
+        Message.StartView { group_id: 0u16, new_view: 5u64, op: 1u64, commit_op: 1u64, from: 2u8, entries: [] },
+        100u64,
+        mut eff,
+    )
+    assert rec.status is .Recovering
+    assert rec.view == 0u64
+
+    // 2. 3-of-3 corrupt WAL stalls safely without fabricating entries!
+    let sim = SimCluster.new(88u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim.run_steps(15u64, 10u64)
+    let kh: [u64; 1] = [1u64]
+    assert sim.propose_on(0u8, std.bytes.of_str("op1"), kh, 1u64) is .Ok(_)
+    assert sim.propose_on(0u8, std.bytes.of_str("op2"), kh, 2u64) is .Ok(_)
+    sim.run_steps(20u64, 10u64)
+    assert sim.is_converged(2u64)
+
+    for r in 0u8..3u8 {
+        sim.inject_bitrot(r, 2u64)
+    }
+    sim.run_steps(40u64, 15u64)
+    for r in 0u64..3u64 {
+        assert sim.replicas[r].status is .Recovering
+        assert sim.replicas[r].corrupt_op == 2u64
+        assert sim.propose_on(r.to_u8(), std.bytes.of_str("blocked"), kh, 3u64) is .Err(.NotNormal)
+    }
+    assert sim.verify_invariants()
+}
+
+test "proto_isolated_higher_view_replica_cannot_lockout_majority" {
+    // TigerBeetle `replica_test.zig:1232`: isolated replica spins up high view; healthy majority stays live
+    // and isolated replica rejoins smoothly on heal!
+    let sim = SimCluster.new(91u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim.run_steps(15u64, 10u64)
+
+    // Isolate node 2 for a long time so it advances through many view-change candidates.
+    sim.isolate_node(2u8)
+    let kh: [u64; 1] = [1u64]
+    for i in 1u64..=10u64 {
+        assert sim.propose_on(0u8, std.bytes.of_str("maj:$i"), kh, i) is .Ok(_)
+        sim.run_steps(25u64, 15u64)
+    }
+    assert sim.replicas[0u64].view == 0u64
+    assert sim.replicas[0u64].commit_op == 10u64
+    assert sim.replicas[2u64].view >= 3u64
+    assert sim.replicas[2u64].status is .ViewChange
+
+    // Heal node 2: healthy primary 0 stays at view 0 (no disruption!) and node 2 rejoins + catches up to 10!
+    sim.heal_all_links()
+    sim.run_steps(60u64, 15u64)
+    assert sim.replicas[0u64].view == 0u64
+    assert sim.replicas[0u64].is_primary()
+    assert sim.is_converged(10u64)
+}
+
+test "proto_duel_of_primaries_consecutive_view_changes" {
+    // TigerBeetle `replica_test.zig:103`: consecutive primary isolations across views 0 -> 1 -> 2 -> 3.
+    let sim = SimCluster.new(103u64, 0u16, 3u8, CommitMode.QuorumRam, FaultConfig {})
+    sim.run_steps(15u64, 10u64)
+    let kh: [u64; 1] = [1u64]
+    let seq: u64 = 1u64
+
+    for round in 0u64..3u64 {
+        let .Some(cur_p) = sim.find_primary() else {
+            assert false
+            return
+        }
+        for _ in 0u64..3u64 {
+            assert sim.propose_on(cur_p, std.bytes.of_str("duel:$round:$seq"), kh, seq) is .Ok(_)
+            seq += 1u64
+            sim.run_steps(4u64, 5u64)
+        }
+        // Isolate current primary right after proposing an uncommitted write, let others elect next view!
+        sim.isolate_node(cur_p)
+        let _ = sim.propose_on(cur_p, std.bytes.of_str("uncommitted:$round"), kh, 9000u64 + round)
+        sim.run_steps(60u64, 15u64)
+        let .Some(next_p) = sim.find_primary() else {
+            assert false
+            return
+        }
+        assert next_p != cur_p
+        assert sim.propose_on(next_p, std.bytes.of_str("post-duel:$round"), kh, seq) is .Ok(_)
+        seq += 1u64
+        sim.run_steps(20u64, 10u64)
+        sim.heal_all_links()
+        sim.run_steps(50u64, 15u64)
+        assert sim.verify_invariants()
+    }
+
+    let .Some(fp) = sim.find_primary() else {
+        assert false
+        return
+    }
+    let final_c = sim.replicas[fp.to_u64()].commit_op
+    assert sim.replicas[fp.to_u64()].view >= 3u64
+    assert sim.is_converged(final_c)
+}

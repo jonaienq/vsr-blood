@@ -17,6 +17,10 @@ priv const TAG_REQUEST_PREPARE: u8 = 5u8
 priv const TAG_START_VIEW_CHANGE: u8 = 6u8
 priv const TAG_DO_VIEW_CHANGE: u8 = 7u8
 priv const TAG_START_VIEW: u8 = 8u8
+priv const TAG_GET_STATE: u8 = 9u8
+priv const TAG_NEW_STATE: u8 = 10u8
+priv const TAG_RECOVERY: u8 = 11u8
+priv const TAG_RECOVERY_RESPONSE: u8 = 12u8
 
 /// Fail-closed binary wire codec errors.
 @derive(Copy, Eq, Show)
@@ -42,6 +46,7 @@ priv fn encode_entry(entry: LogEntry, mut out: std.bytes.Bytes) fails { WireErro
     out.push_u64_le(entry.parent_checksum)
     out.push_u64_le(entry.checksum)
     out.push_u64_le(entry.leader_ts_ms)
+    out.push_u64_le(entry.client_id)
     out.push_u64_le(entry.client_req_id)
     out.push_u32_le(plen.to_u32())
     out.push_bytes(entry.payload.view_of())
@@ -54,6 +59,7 @@ priv fn decode_entry(mut r: std.bytes.Reader) -> LogEntry fails { WireError } {
     let .Some(parent_checksum) = r.u64_le() else { fail WireError.Truncated }
     let .Some(checksum) = r.u64_le() else { fail WireError.Truncated }
     let .Some(leader_ts_ms) = r.u64_le() else { fail WireError.Truncated }
+    let .Some(client_id) = r.u64_le() else { fail WireError.Truncated }
     let .Some(client_req_id) = r.u64_le() else { fail WireError.Truncated }
     let .Some(plen_u32) = r.u32_le() else { fail WireError.Truncated }
     let plen = plen_u32.to_u64()
@@ -71,9 +77,39 @@ priv fn decode_entry(mut r: std.bytes.Reader) -> LogEntry fails { WireError } {
         parent_checksum,
         checksum,
         leader_ts_ms,
+        client_id,
         client_req_id,
         payload,
     }
+}
+
+priv fn encode_entry_vec(
+    entries: [LogEntry],
+    start: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let cnt = entries.len()
+    if cnt > MAX_VIEW_CHANGE_TAIL {
+        out.truncate(start)
+        fail WireError.TooManyEntries { count: cnt }
+    }
+    out.push_u32_le(cnt.to_u32())
+    for i in 0u64..cnt {
+        encode_entry(entries[i], mut out)?
+    }
+}
+
+priv fn decode_entry_vec(mut r: std.bytes.Reader) -> Vec<LogEntry> fails { WireError } {
+    let .Some(cnt_u32) = r.u32_le() else { fail WireError.Truncated }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_VIEW_CHANGE_TAIL {
+        fail WireError.TooManyEntries { count: cnt }
+    }
+    let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(cnt)
+    for _ in 0u64..cnt {
+        entries.push(decode_entry(mut r)?)
+    }
+    entries
 }
 
 /// Encodes a length-prefixed `Message` frame onto `out`.
@@ -88,6 +124,10 @@ pub fn encode_message(msg: Message, mut out: std.bytes.Bytes) fails { WireError 
         Message.StartViewChange { group_id, .. } => (TAG_START_VIEW_CHANGE, group_id),
         Message.DoViewChange { group_id, .. } => (TAG_DO_VIEW_CHANGE, group_id),
         Message.StartView { group_id, .. } => (TAG_START_VIEW, group_id),
+        Message.GetState { group_id, .. } => (TAG_GET_STATE, group_id),
+        Message.NewState { group_id, .. } => (TAG_NEW_STATE, group_id),
+        Message.Recovery { group_id, .. } => (TAG_RECOVERY, group_id),
+        Message.RecoveryResponse { group_id, .. } => (TAG_RECOVERY_RESPONSE, group_id),
     }
 
     out.push_u32_le(WIRE_MAGIC)
@@ -134,35 +174,72 @@ pub fn encode_message(msg: Message, mut out: std.bytes.Bytes) fails { WireError 
             out.push_u64_le(alive_mask)
         },
         Message.DoViewChange { new_view, log_view, op, commit_op, from, entries, .. } => {
-            let cnt = entries.len()
-            if cnt > MAX_VIEW_CHANGE_TAIL {
-                out.truncate(start)
-                fail WireError.TooManyEntries { count: cnt }
-            }
             out.push_u64_le(new_view)
             out.push_u64_le(log_view)
             out.push_u64_le(op)
             out.push_u64_le(commit_op)
             out.push_byte(from)
-            out.push_u32_le(cnt.to_u32())
-            for i in 0u64..cnt {
-                encode_entry(entries[i], mut out)?
-            }
+            encode_entry_vec(entries.view_of(), start, mut out)?
         },
         Message.StartView { new_view, op, commit_op, from, entries, .. } => {
-            let cnt = entries.len()
-            if cnt > MAX_VIEW_CHANGE_TAIL {
-                out.truncate(start)
-                fail WireError.TooManyEntries { count: cnt }
-            }
             out.push_u64_le(new_view)
             out.push_u64_le(op)
             out.push_u64_le(commit_op)
             out.push_byte(from)
-            out.push_u32_le(cnt.to_u32())
-            for i in 0u64..cnt {
-                encode_entry(entries[i], mut out)?
-            }
+            encode_entry_vec(entries.view_of(), start, mut out)?
+        },
+        Message.GetState { view, from, from_op, .. } => {
+            out.push_u64_le(view)
+            out.push_byte(from)
+            out.push_u64_le(from_op)
+        },
+        Message.NewState {
+            view,
+            from,
+            op,
+            commit_op,
+            checkpoint_op,
+            checkpoint_view,
+            checkpoint_checksum,
+            entries,
+            ..
+        } => {
+            out.push_u64_le(view)
+            out.push_byte(from)
+            out.push_u64_le(op)
+            out.push_u64_le(commit_op)
+            out.push_u64_le(checkpoint_op)
+            out.push_u64_le(checkpoint_view)
+            out.push_u64_le(checkpoint_checksum)
+            encode_entry_vec(entries.view_of(), start, mut out)?
+        },
+        Message.Recovery { from, nonce, .. } => {
+            out.push_byte(from)
+            out.push_u64_le(nonce)
+        },
+        Message.RecoveryResponse {
+            view,
+            nonce,
+            from,
+            is_primary,
+            op,
+            commit_op,
+            checkpoint_op,
+            checkpoint_view,
+            checkpoint_checksum,
+            entries,
+            ..
+        } => {
+            out.push_u64_le(view)
+            out.push_u64_le(nonce)
+            out.push_byte(from)
+            out.push_byte(if is_primary { 1u8 } else { 0u8 })
+            out.push_u64_le(op)
+            out.push_u64_le(commit_op)
+            out.push_u64_le(checkpoint_op)
+            out.push_u64_le(checkpoint_view)
+            out.push_u64_le(checkpoint_checksum)
+            encode_entry_vec(entries.view_of(), start, mut out)?
         },
     }
 
@@ -242,31 +319,71 @@ pub fn decode_message(buf: [u8]) -> (Message, u64) fails { WireError } {
         let .Some(op) = r.u64_le() else { fail WireError.Truncated }
         let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
         let .Some(from) = r.u8() else { fail WireError.Truncated }
-        let .Some(cnt_u32) = r.u32_le() else { fail WireError.Truncated }
-        let cnt = cnt_u32.to_u64()
-        if cnt > MAX_VIEW_CHANGE_TAIL {
-            fail WireError.TooManyEntries { count: cnt }
-        }
-        let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(cnt)
-        for _ in 0u64..cnt {
-            entries.push(decode_entry(mut r)?)
-        }
+        let entries = decode_entry_vec(mut r)?
         Message.DoViewChange { group_id, new_view, log_view, op, commit_op, from, entries }
     } else if tag == TAG_START_VIEW {
         let .Some(new_view) = r.u64_le() else { fail WireError.Truncated }
         let .Some(op) = r.u64_le() else { fail WireError.Truncated }
         let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
         let .Some(from) = r.u8() else { fail WireError.Truncated }
-        let .Some(cnt_u32) = r.u32_le() else { fail WireError.Truncated }
-        let cnt = cnt_u32.to_u64()
-        if cnt > MAX_VIEW_CHANGE_TAIL {
-            fail WireError.TooManyEntries { count: cnt }
-        }
-        let entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(cnt)
-        for _ in 0u64..cnt {
-            entries.push(decode_entry(mut r)?)
-        }
+        let entries = decode_entry_vec(mut r)?
         Message.StartView { group_id, new_view, op, commit_op, from, entries }
+    } else if tag == TAG_GET_STATE {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(from_op) = r.u64_le() else { fail WireError.Truncated }
+        Message.GetState { group_id, view, from, from_op }
+    } else if tag == TAG_NEW_STATE {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(checkpoint_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(checkpoint_view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(checkpoint_checksum) = r.u64_le() else { fail WireError.Truncated }
+        let entries = decode_entry_vec(mut r)?
+        Message.NewState {
+            group_id,
+            view,
+            from,
+            op,
+            commit_op,
+            checkpoint_op,
+            checkpoint_view,
+            checkpoint_checksum,
+            entries,
+        }
+    } else if tag == TAG_RECOVERY {
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(nonce) = r.u64_le() else { fail WireError.Truncated }
+        Message.Recovery { group_id, from, nonce }
+    } else if tag == TAG_RECOVERY_RESPONSE {
+        let .Some(view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(nonce) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(from) = r.u8() else { fail WireError.Truncated }
+        let .Some(is_p_u8) = r.u8() else { fail WireError.Truncated }
+        if is_p_u8 > 1u8 {
+            fail WireError.MalformedEntry
+        }
+        let .Some(op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(checkpoint_op) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(checkpoint_view) = r.u64_le() else { fail WireError.Truncated }
+        let .Some(checkpoint_checksum) = r.u64_le() else { fail WireError.Truncated }
+        let entries = decode_entry_vec(mut r)?
+        Message.RecoveryResponse {
+            group_id,
+            view,
+            nonce,
+            from,
+            is_primary: is_p_u8 == 1u8,
+            op,
+            commit_op,
+            checkpoint_op,
+            checkpoint_view,
+            checkpoint_checksum,
+            entries,
+        }
     } else {
         fail WireError.UnknownTag { tag }
     }

@@ -5,13 +5,14 @@ priv fn make_chained_entries(group_id: u16, count: u64) -> Vec<LogEntry> {
     let parent: u64 = 0u64
     for i in 1u64..=count {
         let p = std.bytes.of_str("set k$i val$i")
-        let ck = compute_entry_checksum(group_id, i, 0u64, parent, 1000u64 + i, i, p.view_of())
+        let ck = compute_entry_checksum(group_id, i, 0u64, parent, 1000u64 + i, 1u64, i, p.view_of())
         out.push(LogEntry {
             op: i,
             view: 0u64,
             parent_checksum: parent,
             checksum: ck,
             leader_ts_ms: 1000u64 + i,
+            client_id: 1u64,
             client_req_id: i,
             payload: move p,
         })

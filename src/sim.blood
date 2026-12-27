@@ -43,6 +43,17 @@ pub struct PendingWal {
     pub op: u64
 }
 
+/// One asynchronous checkpoint snapshot transfer scheduled when `Effect.NeedCheckpoint` fires.
+@derive(Copy, Eq, Show)
+pub struct PendingCheckpoint {
+    pub ready_at_ms: u64
+    pub from: u8
+    pub to: u8
+    pub cp_op: u64
+    pub cp_view: u64
+    pub cp_checksum: u64
+}
+
 /// Fault-injection parameters for `SimCluster`.
 @derive(Copy, Eq, Show)
 pub struct FaultConfig {
@@ -65,8 +76,16 @@ pub struct CommittedDigest {
 /// VOPR-style deterministic single-group Multi-VSR+ cluster simulator.
 ///
 /// Every network message is round-tripped through `encode_message`/`decode_message` to exercise
-/// the binary wire codec under packet drop, duplication, reordering, partitions, crashes, and
-/// PAR bitrot healing.
+/// the binary wire codec under packet drop, duplication, reordering, partitions, crashes,
+/// volatile reboots, checkpoint state sync, and PAR bitrot healing.
+///
+/// Continuously checks 6 protocol invariants at every step:
+/// - `SingleActiveLease` (`lease_overlap_violations`),
+/// - `CommitNumberMonotonic` (`commit_monotonic_violations`),
+/// - `CommittedPrefixAgreement` (`prefix_agreement_violations`),
+/// - `NoDuplicateClientOps` (`duplicate_client_op_violations`),
+/// - `Durability` quorum-intersection check (`durability_violations`),
+/// - `HashChainIntegrity` + `Convergence`.
 pub struct SimCluster {
     pub cluster_size: u8
     pub now_ms: u64
@@ -75,38 +94,47 @@ pub struct SimCluster {
     pub replicas: Vec<Replica>
     pub crashed: Vec<bool>
     pub links: Vec<bool>
+    pub disk_views: Vec<u64>
+    pub prev_commit_op: Vec<u64>
     pub queue: Vec<InFlightPacket>
     pub wal_queue: Vec<PendingWal>
+    pub checkpoint_queue: Vec<PendingCheckpoint>
     pub committed_logs: Vec<Vec<LogEntry>>
     pub repair_count: Vec<u64>
     pub oracle_committed: Vec<CommittedDigest>
     pub total_messages_sent: u64
     pub total_messages_dropped: u64
     pub lease_overlap_violations: u64
+    pub commit_monotonic_violations: u64
+    pub durability_violations: u64
+    pub duplicate_client_op_violations: u64
+    pub prefix_agreement_violations: u64
 }
 
-/// Builds a fresh simulated cluster of `cluster_size` replicas for `group_id`.
-pub fn SimCluster.new(
+/// Builds a fresh simulated cluster from a template `Config` (setting each replica's `replica_id`).
+pub fn SimCluster.new_with_config(
     seed: u64,
-    group_id: u16,
-    cluster_size: u8,
-    commit_mode: CommitMode,
+    template: Config,
     faults: FaultConfig,
 ) -> SimCluster {
+    let cluster_size = if template.cluster_size == 0u8 { 1u8 } else { template.cluster_size }
     let n = cluster_size.to_u64()
     let replicas: Vec<Replica> = Vec.with_capacity<Replica>(n)
     let crashed: Vec<bool> = Vec.with_capacity<bool>(n)
+    let disk_views: Vec<u64> = Vec.with_capacity<u64>(n)
+    let prev_commit_op: Vec<u64> = Vec.with_capacity<u64>(n)
     let committed_logs: Vec<Vec<LogEntry>> = Vec.with_capacity<Vec<LogEntry>>(n)
     let repair_count: Vec<u64> = Vec.with_capacity<u64>(n)
     for i in 0u64..n {
         let cfg = Config {
-            group_id,
             replica_id: i.to_u8(),
             cluster_size,
-            commit_mode,
+            ..template
         }
         replicas.push(Replica.new(cfg))
         crashed.push(false)
+        disk_views.push(0u64)
+        prev_commit_op.push(0u64)
         committed_logs.push([])
         repair_count.push(0u64)
     }
@@ -122,15 +150,39 @@ pub fn SimCluster.new(
         replicas,
         crashed,
         links,
+        disk_views,
+        prev_commit_op,
         queue: [],
         wal_queue: [],
+        checkpoint_queue: [],
         committed_logs,
         repair_count,
         oracle_committed: [],
         total_messages_sent: 0u64,
         total_messages_dropped: 0u64,
         lease_overlap_violations: 0u64,
+        commit_monotonic_violations: 0u64,
+        durability_violations: 0u64,
+        duplicate_client_op_violations: 0u64,
+        prefix_agreement_violations: 0u64,
     }
+}
+
+/// Builds a fresh simulated cluster of `cluster_size` replicas for `group_id`.
+pub fn SimCluster.new(
+    seed: u64,
+    group_id: u16,
+    cluster_size: u8,
+    commit_mode: CommitMode,
+    faults: FaultConfig,
+) -> SimCluster {
+    let template = Config {
+        group_id,
+        replica_id: 0u8,
+        cluster_size,
+        commit_mode,
+    }
+    SimCluster.new_with_config(seed, template, faults)
 }
 
 /// Sets directed connectivity `from -> to`.
@@ -166,6 +218,38 @@ pub fn SimCluster.set_crashed(mut sim: SimCluster, node: u8, is_crashed: bool) {
     sim.crashed[node.to_u64()] = is_crashed
 }
 
+/// Simulates a VSR §4.3 volatile crash-reboot of `node`: wipes in-memory state, preserves ONLY
+/// persisted `disk_views[node]`, and initiates `Replica.recover` with `nonce`.
+pub fn SimCluster.reboot_volatile(mut sim: SimCluster, node: u8, nonce: u64) {
+    let idx = node.to_u64()
+    let cfg = sim.replicas[idx].config
+    let saved_disk_view = sim.disk_views[idx]
+
+    // Purge pending async WAL completions for this wiped node.
+    let kept_wal: Vec<PendingWal> = []
+    let old_wal = std.mem.take(mut sim.wal_queue)
+    for w in move old_wal {
+        if w.replica_id != node {
+            kept_wal.push(w)
+        }
+    }
+    sim.wal_queue = move kept_wal
+
+    sim.crashed[idx] = false
+    sim.committed_logs[idx].clear()
+    sim.prev_commit_op[idx] = 0u64
+
+    let effects: Vec<Effect> = []
+    let fresh = Replica.recover(cfg, saved_disk_view, nonce, sim.now_ms, mut effects)
+    let _ = std.mem.replace(mut sim.replicas[idx], move fresh)
+    sim_apply_effects(mut sim, node, move effects)
+}
+
+/// Takes a checkpoint through `cp_op` on `node` (compacting its `PrepareRing`).
+pub fn SimCluster.checkpoint_on(mut sim: SimCluster, node: u8, cp_op: u64) -> bool {
+    sim.replicas[node.to_u64()].take_checkpoint(cp_op)
+}
+
 /// Returns the first non-crashed replica currently believing it is `Normal` primary, if any.
 pub fn SimCluster.find_primary(sim: SimCluster) -> Option<u8> {
     let best: Option<u8> = .None
@@ -181,27 +265,82 @@ pub fn SimCluster.find_primary(sim: SimCluster) -> Option<u8> {
     best
 }
 
-/// Records an emitted `Effect.Commit` into the per-replica log and global safety oracle.
+/// Checks whether replica `r` currently holds `op` with `checksum` (in ring, committed log, or checkpoint).
+priv fn replica_holds_op(sim: SimCluster, r: u64, op: u64, checksum: u64) -> bool {
+    if sim.replicas[r].checkpoint_op >= op {
+        return true
+    }
+    if sim.replicas[r].ring.get_view(op) is .Some(slot) {
+        if !(slot.state is .Empty) && !(slot.state is .Corrupted) && slot.checksum == checksum {
+            return true
+        }
+    }
+    if op > 0u64 && op <= sim.committed_logs[r].len() {
+        if sim.committed_logs[r][op - 1u64].checksum == checksum {
+            return true
+        }
+    }
+    false
+}
+
+/// Records an emitted `Effect.Commit` into the per-replica log and checks continuous properties:
+/// `NoDuplicateClientOps`, `CommittedPrefixAgreement`, and `Durability`.
 priv fn sim_record_commit(mut sim: SimCluster, rid: u8, move entry: LogEntry) {
     let ridx = rid.to_u64()
     let e_op = entry.op
     let e_ck = entry.checksum
     let e_ts = entry.leader_ts_ms
+    let e_cid = entry.client_id
+    let e_req = entry.client_req_id
+
+    // Continuous property: NoDuplicateClientOps.
+    if e_cid > 0u64 && e_req > 0u64 {
+        let log = sim.committed_logs[ridx]
+        for i in 0u64..log.len() {
+            if log[i].client_id == e_cid && log[i].client_req_id == e_req {
+                sim.duplicate_client_op_violations += 1u64
+                break
+            }
+        }
+    }
+
     sim.committed_logs[ridx].push(move entry)
-    // Track canonical digest for each op committed anywhere in the cluster.
-    let found = for i in 0u64..sim.oracle_committed.len() {
+
+    // Continuous property: CommittedPrefixAgreement against global oracle.
+    let found_idx: Option<u64> = for i in 0u64..sim.oracle_committed.len() {
         if sim.oracle_committed[i].op == e_op {
-            break true
+            break .Some(i)
         }
     } else {
-        false
+        .None
     }
-    if !found {
-        sim.oracle_committed.push(CommittedDigest {
-            op: e_op,
-            checksum: e_ck,
-            leader_ts_ms: e_ts,
-        })
+    match found_idx {
+        .Some(idx) => {
+            let dig = sim.oracle_committed[idx]
+            if dig.checksum != e_ck || dig.leader_ts_ms != e_ts {
+                sim.prefix_agreement_violations += 1u64
+            }
+        },
+        .None => {
+            // First time `e_op` commits anywhere in the cluster: check Quorum Durability!
+            let holders: u64 = 0u64
+            let recovering: u64 = 0u64
+            for r in 0u64..sim.replicas.len() {
+                if sim.replicas[r].status is .Recovering {
+                    recovering += 1u64
+                } else if replica_holds_op(sim, r, e_op, e_ck) {
+                    holders += 1u64
+                }
+            }
+            if holders + recovering < quorum_size(sim.cluster_size) {
+                sim.durability_violations += 1u64
+            }
+            sim.oracle_committed.push(CommittedDigest {
+                op: e_op,
+                checksum: e_ck,
+                leader_ts_ms: e_ts,
+            })
+        },
     }
 }
 
@@ -262,18 +401,61 @@ priv fn sim_apply_effects(mut sim: SimCluster, from_rid: u8, move effects: Vec<E
                     op: entry.op,
                 })
             },
+            Effect.PersistView { group_id: _, view } => {
+                let idx = from_rid.to_u64()
+                if view > sim.disk_views[idx] {
+                    sim.disk_views[idx] = view
+                }
+            },
             Effect.Commit { entry } => {
                 sim_record_commit(mut sim, from_rid, move entry)
             },
             Effect.RepairPersist { entry: _ } => {
                 sim.repair_count[from_rid.to_u64()] = sim.repair_count[from_rid.to_u64()] + 1u64
             },
+            Effect.NeedCheckpoint {
+                group_id: _,
+                from,
+                checkpoint_op,
+                checkpoint_view,
+                checkpoint_checksum,
+            } => {
+                let link_up = sim.links[from.to_u64() * n + from_rid.to_u64()]
+                if !link_up || sim.crashed[from.to_u64()] {
+                    continue
+                }
+                let dup = for i in 0u64..sim.checkpoint_queue.len() {
+                    if sim.checkpoint_queue[i].to == from_rid
+                        && sim.checkpoint_queue[i].cp_op == checkpoint_op
+                    {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    let span = if sim.faults.max_delay_ms > sim.faults.min_delay_ms {
+                        sim.faults.max_delay_ms - sim.faults.min_delay_ms + 1u64
+                    } else {
+                        1u64
+                    }
+                    let d = sim.faults.min_delay_ms + sim.rng.range(span)
+                    sim.checkpoint_queue.push(PendingCheckpoint {
+                        ready_at_ms: sim.now_ms + d,
+                        from,
+                        to: from_rid,
+                        cp_op: checkpoint_op,
+                        cp_view: checkpoint_view,
+                        cp_checksum: checkpoint_checksum,
+                    })
+                }
+            },
             Effect.LeaderChanged { .. } => {},
         }
     }
 }
 
-/// Proposes `payload` on `replica_id` and feeds its emitted effects into the simulator.
+/// Proposes an untracked `payload` on `replica_id` and feeds its emitted effects into the simulator.
 pub fn SimCluster.propose_on(
     mut sim: SimCluster,
     replica_id: u8,
@@ -296,6 +478,42 @@ pub fn SimCluster.propose_on(
     res
 }
 
+/// Proposes a client-session-tracked `payload` on `replica_id` and feeds emitted effects into the simulator.
+pub fn SimCluster.propose_client_on(
+    mut sim: SimCluster,
+    replica_id: u8,
+    client_id: u64,
+    client_req_id: u64,
+    move payload: Vec<u8>,
+    key_hashes: [u64],
+) -> Result<ProposeOutcome, ProposeError> {
+    if sim.crashed[replica_id.to_u64()] {
+        return .Err(ProposeError.NotNormal)
+    }
+    let effects: Vec<Effect> = []
+    let res = try sim.replicas[replica_id.to_u64()].propose_client(
+        client_id,
+        client_req_id,
+        move payload,
+        key_hashes,
+        sim.now_ms,
+        mut effects,
+    )
+    sim_apply_effects(mut sim, replica_id, move effects)
+    res
+}
+
+/// Caches a client reply on `replica_id` for `(client_id, req_id)`.
+pub fn SimCluster.cache_reply_on(
+    mut sim: SimCluster,
+    replica_id: u8,
+    client_id: u64,
+    req_id: u64,
+    move reply: Vec<u8>,
+) -> bool {
+    sim.replicas[replica_id.to_u64()].cache_client_reply(client_id, req_id, move reply)
+}
+
 /// Injects a PAR storage corruption on `replica_id` at `corrupt_op`.
 pub fn SimCluster.inject_bitrot(mut sim: SimCluster, replica_id: u8, corrupt_op: u64) {
     let effects: Vec<Effect> = []
@@ -303,8 +521,57 @@ pub fn SimCluster.inject_bitrot(mut sim: SimCluster, replica_id: u8, corrupt_op:
     sim_apply_effects(mut sim, replica_id, move effects)
 }
 
-/// Advances simulation time by `step_ms`, delivering due WAL fsyncs, packets, and timer ticks,
-/// and checking the Single-Active-Lease linearizability invariant at every step.
+/// Delivers a simulated checkpoint snapshot from `cp.from` (or any replica holding `cp.cp_op`) to `cp.to`.
+priv fn sim_deliver_checkpoint(mut sim: SimCluster, cp: PendingCheckpoint) {
+    let to_idx = cp.to.to_u64()
+    if sim.crashed[to_idx] {
+        return
+    }
+    if cp.cp_op <= sim.replicas[to_idx].checkpoint_op {
+        return
+    }
+    // Synchronize the logical state prefix `1..=cp_op` onto `to`'s committed log snapshot.
+    let src_idx = cp.from.to_u64()
+    let donor: Option<u64> = if sim.committed_logs[src_idx].len() >= cp.cp_op {
+        .Some(src_idx)
+    } else {
+        for r in 0u64..sim.committed_logs.len() {
+            if sim.committed_logs[r].len() >= cp.cp_op {
+                break .Some(r)
+            }
+        } else {
+            .None
+        }
+    }
+    if donor is .Some(d_idx) {
+        let cur_len = sim.committed_logs[to_idx].len()
+        if cur_len < cp.cp_op {
+            let extra: Vec<LogEntry> = Vec.with_capacity<LogEntry>(cp.cp_op - cur_len)
+            for k in cur_len..cp.cp_op {
+                extra.push(sim.committed_logs[d_idx][k].clone())
+            }
+            for e in move extra {
+                sim.committed_logs[to_idx].push(move e)
+            }
+        }
+    }
+
+    let effects: Vec<Effect> = []
+    sim.replicas[to_idx].install_checkpoint(
+        cp.cp_op,
+        cp.cp_view,
+        cp.cp_checksum,
+        sim.now_ms,
+        mut effects,
+    )
+    if sim.replicas[to_idx].commit_op > sim.prev_commit_op[to_idx] {
+        sim.prev_commit_op[to_idx] = sim.replicas[to_idx].commit_op
+    }
+    sim_apply_effects(mut sim, cp.to, move effects)
+}
+
+/// Advances simulation time by `step_ms`, delivering due WAL fsyncs, checkpoints, packets, and
+/// timer ticks, and checking continuous safety invariants at every step.
 pub fn SimCluster.step(mut sim: SimCluster, step_ms: u64) {
     sim.now_ms += step_ms
 
@@ -328,7 +595,23 @@ pub fn SimCluster.step(mut sim: SimCluster, step_ms: u64) {
         }
     }
 
-    // 2. Deliver due network packets (decoded back through `wire.decode_message`).
+    // 2. Deliver due checkpoint transfers.
+    let remaining_cp: Vec<PendingCheckpoint> = []
+    let due_cp: Vec<PendingCheckpoint> = []
+    let old_cp = std.mem.take(mut sim.checkpoint_queue)
+    for cp in move old_cp {
+        if cp.ready_at_ms <= sim.now_ms {
+            due_cp.push(cp)
+        } else {
+            remaining_cp.push(cp)
+        }
+    }
+    sim.checkpoint_queue = move remaining_cp
+    for cp in move due_cp {
+        sim_deliver_checkpoint(mut sim, cp)
+    }
+
+    // 3. Deliver due network packets (decoded back through `wire.decode_message`).
     let remaining_pkts: Vec<InFlightPacket> = []
     let due_pkts: Vec<InFlightPacket> = []
     let old_pkts = std.mem.take(mut sim.queue)
@@ -357,7 +640,7 @@ pub fn SimCluster.step(mut sim: SimCluster, step_ms: u64) {
         }
     }
 
-    // 3. Tick all live replicas.
+    // 4. Tick all live replicas.
     for i in 0u64..sim.replicas.len() {
         if !sim.crashed[i] {
             let effects: Vec<Effect> = []
@@ -366,12 +649,20 @@ pub fn SimCluster.step(mut sim: SimCluster, step_ms: u64) {
         }
     }
 
-    // 4. Check Single-Active-Lease linearizability invariant (at most 1 replica holds a live lease).
+    // 5. Continuous invariants: Single-Active-Lease & CommitNumberMonotonic.
     let active_leases: u64 = 0u64
     for i in 0u64..sim.replicas.len() {
         if !sim.crashed[i] {
             if sim.replicas[i].check_read(0xdead_beefu64, sim.now_ms) is .Allowed {
                 active_leases += 1u64
+            }
+            if !(sim.replicas[i].status is .Recovering) {
+                let c = sim.replicas[i].commit_op
+                if c < sim.prev_commit_op[i] {
+                    sim.commit_monotonic_violations += 1u64
+                } else {
+                    sim.prev_commit_op[i] = c
+                }
             }
         }
     }
@@ -387,13 +678,33 @@ pub fn SimCluster.run_steps(mut sim: SimCluster, steps: u64, step_ms: u64) {
     }
 }
 
+/// Checks full cluster convergence: all replicas `Normal`, equal `commit_op == expected_commit_op`,
+/// and all safety invariants intact.
+pub fn SimCluster.is_converged(sim: SimCluster, expected_commit_op: u64) -> bool {
+    if !sim.verify_invariants() {
+        return false
+    }
+    for i in 0u64..sim.replicas.len() {
+        if !(sim.replicas[i].status is .Normal) || sim.replicas[i].commit_op != expected_commit_op {
+            return false
+        }
+    }
+    true
+}
+
 /// Verifies all safety invariants across every replica's committed log:
+/// - zero continuous-property violations (lease overlap, commit monotonicity, quorum durability,
+///   duplicate client ops, prefix agreement),
 /// - contiguous 1..=K op numbering,
 /// - valid hash-chain & CRC32C/WyHash integrity,
-/// - byte-for-byte agreement across all replicas and the global ack oracle,
-/// - zero leader-lease overlap violations.
+/// - byte-for-byte agreement across all replicas and the global ack oracle.
 pub fn SimCluster.verify_invariants(sim: SimCluster) -> bool {
-    if sim.lease_overlap_violations > 0u64 {
+    if sim.lease_overlap_violations > 0u64
+        || sim.commit_monotonic_violations > 0u64
+        || sim.durability_violations > 0u64
+        || sim.duplicate_client_op_violations > 0u64
+        || sim.prefix_agreement_violations > 0u64
+    {
         return false
     }
     let n = sim.replicas.len()
