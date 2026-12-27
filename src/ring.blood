@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// One fixed slot inside the bounded `PrepareRing`.
 pub struct RingSlot {

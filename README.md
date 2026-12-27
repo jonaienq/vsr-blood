@@ -1,6 +1,6 @@
-# aorta-vsr
+# vsr-blood
 
-A clean-room, bounded-memory **Multi-VSR+** consensus and replication engine written in [Blood](https://blood-lang.org/) (`0.0.25+`), built as the high-availability core for **aorta** (a drop-in Redis/Valkey/DragonflyDB replacement).
+A clean-room, bounded-memory **Multi-VSR+** consensus and replication engine written in [Blood](https://blood-lang.org/) (`0.0.25+`), exporting package `vsr` for high-availability distributed storage and KV engines (including **aorta**).
 
 ## Core capabilities
 

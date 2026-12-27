@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// One slot in the open-addressed Dirty Key Tracker table.
 @derive(Copy, Eq, Show)

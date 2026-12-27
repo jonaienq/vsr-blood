@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// Maximum replicas supported per consensus group (backed by 64-bit quorum bitmasks).
 pub const MAX_CLUSTER_SIZE: u8 = 64u8

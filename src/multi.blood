@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// Multi-group VSR+ coordinator managing `G` independent consensus groups over all 16,384 Redis
 /// hash-slots on one cluster node (decoupled from local CPU core count `N`).

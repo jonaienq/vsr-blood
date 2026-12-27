@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// Default bounded capacity for the per-group client session table (power of two).
 pub const DEFAULT_CLIENT_TABLE_CAP: u64 = 1024u64

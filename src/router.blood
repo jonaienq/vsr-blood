@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// Redis Cluster CRC16-CCITT (XMODEM, polynomial 0x1021, initial value 0x0000).
 @overflow(wrap)

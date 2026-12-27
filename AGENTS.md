@@ -1,8 +1,8 @@
-# aorta-vsr — agent & contributor guide
+# vsr-blood — agent & contributor guide
 
 `CLAUDE.md` points to this file.
 
-`aorta-vsr` is the standalone **Multi-VSR+** consensus and replication library for **aorta** (a drop-in Redis/Valkey/DragonflyDB replacement written in Blood `0.0.25+`).
+`vsr-blood` (Blood package `vsr`) is a standalone **Multi-VSR+** consensus and replication library written in Blood `0.0.25+`.
 
 ## Architecture
 

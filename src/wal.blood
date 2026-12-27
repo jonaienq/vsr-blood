@@ -1,7 +1,7 @@
-namespace aorta_vsr
+namespace vsr
 
-/// WAL frame magic `"AVAW"` in little-endian u32.
-pub const WAL_MAGIC: u32 = 0x5741_5641u32
+/// WAL frame magic `"VSRW"` in little-endian u32.
+pub const WAL_MAGIC: u32 = 0x5752_5356u32
 
 /// WAL format version.
 pub const WAL_VERSION: u16 = 1u16

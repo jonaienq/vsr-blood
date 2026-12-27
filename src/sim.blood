@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// Deterministic SplitMix64 PRNG for VOPR simulation reproducibility.
 @derive(Copy, Eq, Show)

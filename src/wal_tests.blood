@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 priv fn make_chained_entries(group_id: u16, count: u64) -> Vec<LogEntry> {
     let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)

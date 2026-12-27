@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// Pure, deterministic, zero-I/O Multi-VSR+ replica state machine for one consensus group.
 ///

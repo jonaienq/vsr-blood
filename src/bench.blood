@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 /// Benchmarks Redis 16,384 CRC16 hash-slot extraction (`{hashtag}` fast path).
 pub fn bench_redis_hash_slot(mut b: std.perf.Bencher) -> u64 {

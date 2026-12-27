@@ -1,7 +1,7 @@
-namespace aorta_vsr
+namespace vsr
 
-/// Wire protocol magic bytes `"AVSR"` in little-endian u32.
-pub const WIRE_MAGIC: u32 = 0x5253_5641u32
+/// Wire protocol magic bytes `"VSRB"` in little-endian u32.
+pub const WIRE_MAGIC: u32 = 0x4252_5356u32
 
 /// Current binary wire format version.
 pub const WIRE_VERSION: u8 = 1u8

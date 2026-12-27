@@ -1,10 +1,10 @@
-# ADR 0001 — Multi-VSR+ consensus and replication engine for aorta
+# ADR 0001 — Multi-VSR+ consensus and replication engine (`vsr-blood`)
 
 Status: Accepted
 
 ## Context
 
-`aorta` is a drop-in Redis/Valkey/DragonflyDB replacement written in Blood (`0.0.25+`) that defaults to HA multi-node operation (RF=3) while supporting single-node (RF=1) as a zero-overhead special case.
+`vsr-blood` (Blood package `vsr`) provides a high-availability multi-node (RF=3 default, RF=1 zero-overhead fast path) consensus and replication substrate in Blood (`0.0.25+`) for single-connection client-server systems such as drop-in Redis/Valkey/DragonflyDB engines (for example `aorta`).
 
 Drop-in Redis/Valkey clients (`redis-cli`, `ioredis`, `go-redis`, `valkey-glide`, `lettuce`) speak RESP over a single TCP connection to one server, so every synchronous replicated write pays `1 client RTT + 1 intra-cluster RTT`. Performance and resilience therefore hinge on:
 
@@ -17,7 +17,7 @@ Drop-in Redis/Valkey clients (`redis-cli`, `ioredis`, `go-redis`, `valkey-glide`
 
 ## Decision
 
-Implement `aorta-vsr` as a standalone, pure-step, zero-I/O Blood library providing **Multi-VSR+**:
+Implement `vsr-blood` (Blood package `vsr`) as a standalone, pure-step, zero-I/O Blood library providing **Multi-VSR+**:
 
 1. **Core state machine (`Replica`) — Viewstamped Replication with formal safety guards:**
    - Monotonic `view: u64`, `disk_view: u64`, `log_view: u64`, `op: u64`, `commit_op: u64`, and `checkpoint_op: u64`.
@@ -63,7 +63,7 @@ Implement `aorta-vsr` as a standalone, pure-step, zero-I/O Blood library providi
    - `MultiVsr` hosts `G` independent `Replica` groups per node with leaders spread across nodes at view 0.
 
 8. **Binary wire codec (`wire.blood`):**
-   - Little-endian 12-byte frame header (`WIRE_MAGIC = "AVSR"`, `WIRE_VERSION = 1`, tag `1..=12`, `group_id`, `payload_len`) covering all 12 `Message` variants (`Prepare`, `PrepareOk`, `Commit`, `HeartbeatOk`, `RequestPrepare`, `StartViewChange`, `DoViewChange`, `StartView`, `GetState`, `NewState`, `Recovery`, `RecoveryResponse`).
+   - Little-endian 12-byte frame header (`WIRE_MAGIC = "VSRB"`, `WIRE_VERSION = 1`, tag `1..=12`, `group_id`, `payload_len`) covering all 12 `Message` variants (`Prepare`, `PrepareOk`, `Commit`, `HeartbeatOk`, `RequestPrepare`, `StartViewChange`, `DoViewChange`, `StartView`, `GetState`, `NewState`, `Recovery`, `RecoveryResponse`).
    - Fail-closed on bad magic, unsupported version, unknown tag, truncated payload, or frame length exceeding `MAX_FRAME_BYTES`.
 
 ## Memory bounds (Never-OOM audit)

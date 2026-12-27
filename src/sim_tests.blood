@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 test "rf1_single_node_fast_path_and_dkt" {
     // QuorumRam: commits synchronously in 0 network messages.

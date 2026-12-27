@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 // Consolidated VSR protocol edge-case and formal-safety regression suite incorporating
 // scenarios from TigerBeetle (`src/vsr/replica_test.zig`), `penberg/vsr-rs` (`tests/cluster.rs`),

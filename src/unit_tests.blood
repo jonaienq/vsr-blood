@@ -1,4 +1,4 @@
-namespace aorta_vsr
+namespace vsr
 
 test "redis_crc16_spec_vectors" {
     // Official XMODEM CRC16-CCITT test vector: "123456789" -> 0x31C3
