@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vsr — Multi-VSR+ Consensus for Blood</title>
+  <meta name="description" content="Bounded-memory Multi-VSR+ consensus and replication engine for Blood 0.0.25+ with epoch-fenced dynamic membership, 0-RTT Dirty Key Tracker lease reads, PAR bitrot healing, and VOPR deterministic simulation.">
+  <style>
+    :root {
+      --bg: #0c0d10;
+      --surface: #14161c;
+      --border: #252936;
+      --text: #eef0f6;
+      --muted: #9aa3b5;
+      --accent: #e5484d;
+      --accent-soft: rgba(229, 72, 77, 0.14);
+      --ok: #3dd68c;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #fafafc;
+        --surface: #ffffff;
+        --border: #e3e6ef;
+        --text: #12151f;
+        --muted: #596275;
+        --accent: #c92a2a;
+        --accent-soft: rgba(201, 42, 42, 0.09);
+        --ok: #1b8a5a;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .nav {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--text);
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .nav-links {
+      display: flex;
+      gap: 18px;
+      font-size: 0.92rem;
+    }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    main {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 44px 24px 72px;
+    }
+    .hero h1 {
+      font-size: clamp(2rem, 4.5vw, 3rem);
+      line-height: 1.12;
+      letter-spacing: -0.025em;
+      margin: 0 0 14px;
+    }
+    .hero p {
+      font-size: 1.1rem;
+      color: var(--muted);
+      max-width: 720px;
+      margin: 0 0 24px;
+    }
+    .cta-row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 36px;
+    }
+    .btn {
+      display: inline-block;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.94rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn:hover { text-decoration: none; opacity: 0.92; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin: 28px 0 44px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1rem;
+      letter-spacing: -0.01em;
+    }
+    .card p {
+      margin: 0;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+    h2 {
+      font-size: 1.45rem;
+      letter-spacing: -0.015em;
+      margin: 44px 0 14px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    pre {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.87rem;
+      line-height: 1.5;
+      margin: 14px 0 20px;
+    }
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+    }
+    p code, li code, td code {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 16px 0 24px;
+      font-size: 0.92rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      font-weight: 600;
+      color: var(--muted);
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .num { text-align: right; font-family: var(--mono); }
+    footer {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 24px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.86rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <div class="brand">
+        <span>vsr</span>
+        <span class="badge">Blood 0.0.25+</span>
+        <span class="badge">v0.1.0</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#install">Install</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="#api">API</a>
+        <a href="#reconfig">Reconfig</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="https://github.com/jonaienq/vsr-blood">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>Multi-VSR+ Consensus for Blood</h1>
+      <p>
+        <code>vsr</code> is a pure, zero-I/O, bounded-memory Viewstamped Replication state machine
+        written in <a href="https://blood-lang.org/">Blood</a>. Designed for high-throughput
+        distributed KV stores and storage engines (including
+        <a href="https://github.com/jonaienq/aorta">Aorta</a>), with deterministic VOPR simulation,
+        0-RTT lease reads, epoch-fenced dynamic membership, and PAR storage-fault healing.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="#install">Add to package.blood</a>
+        <a class="btn" href="https://github.com/jonaienq/vsr-blood">Source on GitHub</a>
+        <a class="btn" href="https://github.com/jonaienq/vsr-blood/blob/main/docs/adr/0001-multi-vsr-plus.md">Architecture ADR</a>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h3>Zero-I/O State Machine</h3>
+        <p><code>Replica</code> and <code>MultiVsr</code> perform zero network or disk syscalls. Every transition emits typed <code>Effect</code> values for your reactor or deterministic simulator.</p>
+      </div>
+      <div class="card">
+        <h3>Bounded Never-OOM Ring</h3>
+        <p>Fixed-size power-of-two <code>PrepareRing</code> with fail-closed backpressure, hash-chained CRC32C/WyHash checksums, and out-of-order <code>Prepare</code> buffering + NACK repair.</p>
+      </div>
+      <div class="card">
+        <h3>0-RTT Linearizable Reads</h3>
+        <p>Monotonic leader leases paired with a bounded per-group <code>DirtyKeyTracker</code> serve clean-key reads directly on the primary in 0 network RTT while unrelated writes replicate.</p>
+      </div>
+      <div class="card">
+        <h3>Epoch-Fenced Reconfig</h3>
+        <p>Ongaro &sect;4.1 single-server membership transitions (<code>3 &rarr; 4 &rarr; 3</code>), <code>VSRE</code> epoch-fenced wire envelopes, and 1-RTT voluntary leadership transfer without quorum loss.</p>
+      </div>
+      <div class="card">
+        <h3>Omni-Paxos &amp; PAR Healing</h3>
+        <p>Quorum-connected view selection survives asymmetric partitions; proactive primary abdication prevents send-only hangs; committed bitrot repairs from healthy quorum peers.</p>
+      </div>
+      <div class="card">
+        <h3>54 Guarded VOPR Tests</h3>
+        <p>Verified under <code>blood test --guard</code> with seeded network chaos (loss, reorder, duplication, partitions, mid-write kills, bitrot) and <code>std.sim.Disk</code> crash-cut sweeps.</p>
+      </div>
+    </section>
+
+    <h2 id="install">Install</h2>
+    <p>Add <code>vsr</code> as a Git dependency in your <code>package.blood</code> (requires Blood <code>0.0.25+</code>):</p>
+<pre><code>Package {
+    name: "my_store"
+    version: "0.1.0"
+    deps: [
+        Dep {
+            name: "vsr"
+            source: .Git {
+                url: "https://github.com/jonaienq/vsr-blood"
+                rev: "7521637465bfe0a03872943e64b06984f88b6366"
+            }
+            caps: [.Fs]
+        }
+    ]
+}</code></pre>
+    <p>Then fetch and verify:</p>
+<pre><code>blood pkg update &amp;&amp; blood pkg fetch
+blood check --all-errors &amp;&amp; blood test --guard</code></pre>
+
+    <h2 id="quickstart">Quick Start</h2>
+<pre><code>namespace my_store
+
+pub fn init_cluster(node_id: u16, now_ms: u64) -&gt; vsr.MultiVsr {
+    // 12 Multi-VSR+ groups across 3 pods (RF=3), sharded across 4 cores.
+    let memberships: Vec&lt;Vec&lt;u16&gt;&gt; = []
+    for _ in 0u16..12u16 {
+        memberships.push([0u16, 1u16, 2u16])
+    }
+    let node = vsr.MultiVsr.new_with_memberships(
+        node_id,
+        memberships.view_of(),
+        4u16,
+        vsr.CommitMode.QuorumRam, // or CommitMode.QuorumDurable
+    )
+    // Anchor liveness timers when driving with a Unix-epoch millisecond clock.
+    node.reset_liveness(now_ms)
+    node
+}
+
+pub fn propose_write(
+    mut node: vsr.MultiVsr,
+    key: [u8],
+    payload: Vec&lt;u8&gt;,
+    key_hash: u64,
+    now_ms: u64,
+    mut fx: Vec&lt;vsr.Effect&gt;,
+) -&gt; Result&lt;u64, vsr.ProposeError&gt; {
+    try node.propose_key(key, move payload, [key_hash], now_ms, mut fx)
+}</code></pre>
+
+    <h2 id="api">Core API Reference</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Symbol</th>
+          <th>Purpose</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>vsr.MultiVsr</code></td>
+          <td>Manages <code>G</code> independent consensus groups behind a single <code>ClusterRouter</code> (16,384 Redis CRC16 slots with <code>{hashtag}</code> support).</td>
+        </tr>
+        <tr>
+          <td><code>vsr.Replica</code></td>
+          <td>Single-group VSR state machine: <code>propose</code>, <code>propose_client</code>, <code>propose_reconfig</code>, <code>transfer_leadership_to_node</code>, <code>check_read</code>, <code>on_envelope</code>, <code>on_tick</code>, <code>on_wal_written</code>, <code>restore_from_disk</code>.</td>
+        </tr>
+        <tr>
+          <td><code>vsr.Envelope</code> / <code>wire</code></td>
+          <td><code>encode_envelope</code> / <code>decode_envelope</code> framing <code>VSRE</code> + <code>config_epoch: u64</code> + protocol message (with legacy <code>VSRB</code> fallback).</td>
+        </tr>
+        <tr>
+          <td><code>vsr.GroupMembership</code></td>
+          <td>Voter set mapping logical replica indices to physical <code>node_id: u16</code>, enforcing Ongaro &sect;4.1 single-server diffs via <code>validate_single_step</code>.</td>
+        </tr>
+        <tr>
+          <td><code>vsr.ClusterRouter</code></td>
+          <td>256-entry LUT <code>crc16_ccitt</code>, <code>redis_hash_slot</code>, <code>group_for_slot</code>, <code>group_for_key</code>, <code>core_for_key</code>, and <code>colocated_group</code>.</td>
+        </tr>
+        <tr>
+          <td><code>vsr.CommitMode</code></td>
+          <td><code>QuorumRam</code> (commit once quorum holds ops in RAM) or <code>QuorumDurable</code> (wait for local WAL <code>on_wal_written</code> durability before quorum ack/commit).</td>
+        </tr>
+        <tr>
+          <td><code>vsr.Effect</code></td>
+          <td>Typed reactor actions: <code>Send</code>, <code>Persist</code>, <code>PersistView</code>, <code>Commit</code>, <code>LeaderChanged</code>, <code>ConfigChanged</code>, <code>NeedConfig</code>, <code>NeedCheckpoint</code>, <code>RepairPersist</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2 id="reconfig">Epoch-Fenced Dynamic Reconfiguration</h2>
+    <p>
+      To swap a voter in an RF=3 group without ever creating disjoint quorums, drive two single-server
+      transitions through <code>MultiVsr.propose_reconfig</code>:
+    </p>
+    <ol>
+      <li>Stream a verified checkpoint to the joining learner and wait until it catches up.</li>
+      <li>Expand <code>[A, B, C] &rarr; [A, B, C, D]</code> (quorum <code>2 &rarr; 3</code>, overlapping on at least 1 node).</li>
+      <li>If removing the current primary, call <code>MultiVsr.transfer_leadership(group_id, target_node_id, now_ms, mut fx)</code> for a 1-RTT handoff.</li>
+      <li>Shrink <code>[A, B, C, D] &rarr; [A, B, D]</code> (quorum <code>3 &rarr; 2</code>, overlapping on at least 1 node).</li>
+    </ol>
+    <p>
+      <code>Replica.on_envelope</code> fences every message by <code>config_epoch</code>: stale-epoch messages are dropped and higher-epoch messages emit <code>Effect.NeedConfig</code>.
+    </p>
+
+    <h2 id="benchmarks">Benchmarks</h2>
+    <p>Measured with <code>blood bench</code> (<code>-O3</code>, Apple Silicon):</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Benchmark</th>
+          <th class="num">Median</th>
+          <th class="num">p95</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>bench_dkt_cycle</code> (mark + lookup + release)</td><td class="num">8.87 ns/op</td><td class="num">10.28 ns/op</td></tr>
+        <tr><td><code>bench_redis_hash_slot</code> (<code>{hashtag}</code> CRC16 LUT)</td><td class="num">9.62 ns/op</td><td class="num">10.52 ns/op</td></tr>
+        <tr><td><code>bench_client_table_dedup</code> (check + inflight + commit)</td><td class="num">64.03 ns/op</td><td class="num">75.42 ns/op</td></tr>
+        <tr><td><code>bench_wire_prepare_roundtrip</code> (64B payload codec)</td><td class="num">70.67 ns/op</td><td class="num">72.93 ns/op</td></tr>
+        <tr><td><code>bench_rf1_propose_commit</code> (single-node 0-RTT)</td><td class="num">112.9 ns/op</td><td class="num">134.2 ns/op</td></tr>
+        <tr><td><code>bench_rf3_quorum_ram_commit</code> (RF=3 quorum round-trip)</td><td class="num">316.6 ns/op</td><td class="num">339.2 ns/op</td></tr>
+      </tbody>
+    </table>
+  </main>
+
+  <footer>
+    <span>MIT License &middot; <a href="https://github.com/jonaienq/vsr-blood">jonaienq/vsr-blood</a></span>
+    <span>Part of the <a href="https://bloodpkgs.org/">bloodpkgs.org</a> ecosystem for <a href="https://blood-lang.org/">Blood</a></span>
+  </footer>
+</body>
+</html>
