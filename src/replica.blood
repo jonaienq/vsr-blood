@@ -1762,6 +1762,14 @@ priv fn maybe_send_do_view_change(mut r: Replica, now_ms: u64, mut effects: Vec<
 
 /// Advances timers (heartbeats, lease expiry, proactive primary abdication, exponential-backoff
 /// view-change timeout, PAR repair retries, and §4.3 recovery retries).
+/// Anchors liveness timers to `now_ms` at startup so reactors using Unix-epoch clocks grant
+/// replicas a full `election_timeout_ms` grace window before initiating view changes.
+pub fn Replica.reset_liveness(mut r: Replica, now_ms: u64) {
+    r.last_primary_contact_ms = now_ms
+    r.last_quorum_ack_ms = now_ms
+    r.last_vc_attempt_ms = now_ms
+}
+
 pub fn Replica.on_tick(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>) {
     let n = r.config.cluster_size
     if r.retired || n <= 1u8 {
@@ -2198,6 +2206,62 @@ pub fn Replica.on_message(
                 return
             }
             maybe_rejoin_live_view(mut r, view, from, now_ms)
+            if (r.status is .ViewChange)
+                && view < r.view
+                && primary_for_view(r.config.group_id, view, r.config.cluster_size) == from
+                && (view < r.voted_view || view < r.disk_view || view < r.checkpoint_view)
+            {
+                // This replica already promised a higher view (`voted_view`/`disk_view`), so
+                // Vanlightly Defect #5 forbids rejoining `view`. Nudge the live primary `from`
+                // onto the lowest view `>= max(r.view, voted_view, disk_view, checkpoint_view)`
+                // owned by `from` via direct `DoViewChange`, healing PreVote livelock in 1 RTT
+                // with zero leadership churn.
+                let target_v = r.view
+                if r.voted_view > target_v {
+                    target_v = r.voted_view
+                }
+                if r.disk_view > target_v {
+                    target_v = r.disk_view
+                }
+                if r.checkpoint_view > target_v {
+                    target_v = r.checkpoint_view
+                }
+                let steps: u8 = 0u8
+                while steps < r.config.cluster_size
+                    && primary_for_view(r.config.group_id, target_v, r.config.cluster_size) != from
+                {
+                    target_v += 1u64
+                    steps += 1u8
+                }
+                if primary_for_view(r.config.group_id, target_v, r.config.cluster_size) == from
+                    && (r.dvc_sent_for_view != target_v
+                        || now_ms >= r.last_heartbeat_sent_ms + r.config.heartbeat_ms)
+                {
+                    if target_v > r.view {
+                        start_view_change(mut r, target_v, now_ms, mut effects)
+                    }
+                    persist_view_if_higher(mut r, target_v, mut effects)
+                    if target_v > r.voted_view {
+                        r.voted_view = target_v
+                    }
+                    r.dvc_sent_for_view = target_v
+                    r.last_heartbeat_sent_ms = now_ms
+                    let tail = r.ring.collect_tail(r.checkpoint_op + 1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+                    effects.push(Effect.Send {
+                        to: from,
+                        msg: Message.DoViewChange {
+                            group_id: r.config.group_id,
+                            new_view: target_v,
+                            log_view: r.log_view,
+                            op: r.op,
+                            commit_op: r.commit_op,
+                            from: r.config.replica_id,
+                            entries: move tail,
+                        },
+                    })
+                }
+                return
+            }
             if view < r.view || !(r.status is .Normal) {
                 return
             }

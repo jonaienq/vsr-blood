@@ -226,6 +226,14 @@ pub fn MultiVsr.transfer_leadership(
     m.groups[idx].transfer_leadership_to_node(target_node_id, now_ms, mut effects)
 }
 
+/// Anchors all groups' liveness timers to `now_ms` at startup so Unix-epoch clocks do not trigger
+/// an immediate view-change storm before peer connections settle.
+pub fn MultiVsr.reset_liveness(mut m: MultiVsr, now_ms: u64) {
+    for i in 0u64..m.groups.len() {
+        m.groups[i].reset_liveness(now_ms)
+    }
+}
+
 /// Delivers a local WAL durability notification to `group_id`.
 pub fn MultiVsr.on_wal_written(
     mut m: MultiVsr,

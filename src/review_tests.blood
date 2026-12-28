@@ -568,3 +568,53 @@ test "restore_from_disk_replays_wal_and_preserves_disk_view" {
     assert cold.last_prepared_checksum == p.last_prepared_checksum
 }
 
+/// A replica locked out of a healthy lower view by a higher persisted `disk_view`/`voted_view`
+/// heals in 1 RTT without leadership churn or regressing `disk_view`, and `reset_liveness`
+/// prevents startup election storms under Unix-epoch clocks.
+test "voted_view_above_live_view_heals_without_livelock_and_reset_liveness_works" {
+    let cfg = Config { group_id: 0u16, cluster_size: 3u8 }
+    let pods: Vec<Replica> = [
+        Replica.new_with_membership(cfg, 0u16, 0u64, [0u16, 1u16, 2u16]),
+        Replica.new_with_membership(cfg, 1u16, 0u64, [0u16, 1u16, 2u16]),
+        Replica.new_with_membership(cfg, 2u16, 0u64, [0u16, 1u16, 2u16]),
+    ]
+    // Anchor all replicas to a real Unix-epoch millisecond clock: first tick must NOT start ViewChange.
+    let epoch_ms = 1_798_000_000_000u64
+    for i in 0u64..3u64 {
+        pods[i].reset_liveness(epoch_ms)
+    }
+    let boot_fx: Vec<Effect> = []
+    pods[1u64].on_tick(epoch_ms + 5u64, mut boot_fx)
+    assert pods[1u64].status is .Normal
+    assert pods[1u64].view == 0u64
+
+    // Simulate pod 1 persisting `disk_view = 1` in ViewChange while pods 0 & 2 remain healthy in view 0.
+    pods[1u64].restore_from_disk(1u64, 0u64, [0u16, 1u16, 2u16], 0u64, 0u64, 0u64, 0u64, [], epoch_ms)
+    let vc_fx: Vec<Effect> = []
+    pods[1u64].on_tick(epoch_ms + 1000u64, mut vc_fx)
+    assert pods[1u64].status is .ViewChange
+    assert pods[1u64].disk_view >= 1u64
+
+    // Primary pod 0 sends a live Commit(view=0) heartbeat to pod 1: pod 1 must nudge pod 0 onto
+    // a view >= disk_view owned by pod 0, healing all 3 replicas to Normal in 1 RTT.
+    let q: Vec<(u16, Envelope)> = []
+    let hb = Message.Commit {
+        group_id: 0u16,
+        view: 0u64,
+        commit_op: 0u64,
+        from: 0u8,
+        alive_mask: 7u64,
+        sent_at_ms: epoch_ms + 1000u64,
+    }
+    q.push((1u16, Envelope { config_epoch: 0u64, msg: move hb }))
+    rtest_drain_envelopes(mut pods, mut q, epoch_ms + 1010u64)
+
+    for i in 0u64..3u64 {
+        assert pods[i].status is .Normal
+        assert pods[i].view >= 1u64
+        assert pods[i].view >= pods[i].disk_view
+        assert pods[i].primary_node_id() == 0u16
+    }
+}
+
+
