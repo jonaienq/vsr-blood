@@ -84,7 +84,13 @@ pub enum ProposeOutcome {
     CachedReply { op: u64, reply: Vec<u8> },
 }
 
-/// Typed failure returned when proposing a new client write batch.
+/// Sentinel magic bytes `"RCFG"` prefixing internal membership-reconfiguration log entries.
+pub const RECONFIG_PAYLOAD_MAGIC: u32 = 0x4746_4352u32
+
+/// Envelope wire magic bytes `"VSRE"` for epoch-fenced VSR protocol frames.
+pub const ENVELOPE_WIRE_MAGIC: u32 = 0x4552_5356u32
+
+/// Typed failure returned when proposing a new client write batch or reconfiguration.
 @derive(Copy, Eq, Show)
 pub enum ProposeError {
     NotPrimary { primary_hint: u8 },
@@ -93,6 +99,137 @@ pub enum ProposeError {
     DirtyTableFull,
     PayloadTooLarge,
     StaleRequest,
+    ReconfigInFlight,
+    InvalidReconfig,
+}
+
+/// Epoch-fenced voter membership for one Multi-VSR+ consensus group.
+/// Maps VSR local replica indices (`0..voters.len()`) to physical cluster `node_id`s.
+@derive(Eq, Show)
+pub struct GroupMembership {
+    pub config_epoch: u64
+    pub voters: Vec<u16>
+    pub retired: bool
+}
+
+/// Builds the default epoch-0 membership `[0, 1, ..., cluster_size - 1]`.
+pub fn GroupMembership.default_for(cluster_size: u8) -> GroupMembership {
+    let n = if cluster_size == 0u8 { 1u64 } else { cluster_size.to_u64() }
+    let vs: Vec<u16> = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        vs.push(i.to_u16())
+    }
+    GroupMembership { config_epoch: 0u64, voters: move vs, retired: false }
+}
+
+/// Returns the VSR `replica_id` (`0..voters.len()`) for physical `node_id`, or `.None`.
+pub fn GroupMembership.index_of(m: GroupMembership, node_id: u16) -> Option<u8> {
+    for i in 0u64..m.voters.len() {
+        if m.voters[i] == node_id {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+/// Returns the physical `node_id` for VSR `replica_id`, or `.None` if out of range.
+pub fn GroupMembership.node_id_of(m: GroupMembership, replica_id: u8) -> Option<u16> {
+    let idx = replica_id.to_u64()
+    if idx < m.voters.len() {
+        .Some(m.voters[idx])
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` if `node_id` is currently a voting member of this group.
+pub fn GroupMembership.contains(m: GroupMembership, node_id: u16) -> bool {
+    m.index_of(node_id).is_some()
+}
+
+/// Validates Ongaro §4.1 single-server membership safety: `new_voters` must be non-empty,
+/// duplicate-free, bounded by `MAX_CLUSTER_SIZE`, and differ from `old_voters` by exactly 1
+/// added OR 1 removed voter (guaranteeing quorum intersection at every transition).
+pub fn GroupMembership.validate_single_step(old_voters: [u16], new_voters: [u16]) -> bool {
+    let n_new = new_voters.len()
+    if n_new == 0u64 || n_new > MAX_CLUSTER_SIZE.to_u64() {
+        return false
+    }
+    for i in 0u64..n_new {
+        for j in (i + 1u64)..n_new {
+            if new_voters[i] == new_voters[j] {
+                return false
+            }
+        }
+    }
+    let added: u64 = 0u64
+    for i in 0u64..n_new {
+        let v = new_voters[i]
+        let in_old = for k in 0u64..old_voters.len() {
+            if old_voters[k] == v {
+                break true
+            }
+        } else {
+            false
+        }
+        if !in_old {
+            added += 1u64
+        }
+    }
+    let removed: u64 = 0u64
+    for i in 0u64..old_voters.len() {
+        let v = old_voters[i]
+        let in_new = for k in 0u64..n_new {
+            if new_voters[k] == v {
+                break true
+            }
+        } else {
+            false
+        }
+        if !in_new {
+            removed += 1u64
+        }
+    }
+    (added + removed) == 1u64
+}
+
+/// Encodes an internal membership-change log entry payload (`RECONFIG_PAYLOAD_MAGIC`, `new_epoch`, `new_voters`).
+pub fn encode_reconfig_payload(new_epoch: u64, new_voters: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(14u64 + new_voters.len() * 2u64)
+    out.push_u32_le(RECONFIG_PAYLOAD_MAGIC)
+    out.push_u64_le(new_epoch)
+    out.push_u16_le(new_voters.len().to_u16())
+    for i in 0u64..new_voters.len() {
+        out.push_u16_le(new_voters[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an internal membership-change log entry payload, or returns `.None` for normal client ops.
+pub fn decode_reconfig_payload(payload: [u8]) -> Option<(u64, Vec<u16>)> {
+    if payload.len() < 14u64 {
+        return .None
+    }
+    if std.bytes.load_u32_le(payload, 0u64) != RECONFIG_PAYLOAD_MAGIC {
+        return .None
+    }
+    let new_epoch = std.bytes.load_u64_le(payload, 4u64)
+    let cnt = std.bytes.load_u16_le(payload, 12u64).to_u64()
+    if cnt == 0u64 || cnt > MAX_CLUSTER_SIZE.to_u64() || payload.len() != 14u64 + cnt * 2u64 {
+        return .None
+    }
+    let vs: Vec<u16> = Vec.with_capacity<u16>(cnt)
+    for i in 0u64..cnt {
+        vs.push(std.bytes.load_u16_le(payload, 14u64 + i * 2u64))
+    }
+    .Some((new_epoch, move vs))
+}
+
+/// Epoch-fenced protocol envelope wrapping one `Message` with its sender's `config_epoch`.
+@derive(Eq, Show)
+pub struct Envelope {
+    pub config_epoch: u64
+    pub msg: Message
 }
 
 /// Configuration for a single VSR+ consensus group replica.
@@ -238,6 +375,8 @@ pub enum Effect {
         checkpoint_checksum: u64
     },
     LeaderChanged { group_id: u16, view: u64, primary: u8 },
+    ConfigChanged { group_id: u16, config_epoch: u64, voters: Vec<u16>, retired: bool },
+    NeedConfig { group_id: u16, from_replica: u8, target_epoch: u64 },
 }
 
 /// Deterministic primary replica for `(group_id, view)` spreading leaders across nodes at view 0.

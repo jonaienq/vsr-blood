@@ -75,6 +75,13 @@ pub struct Replica {
 
     // PAR storage-fault repair state (`0` = healthy)
     pub corrupt_op: u64
+
+    // Epoch-fenced dynamic group membership (Ongaro §4.1 single-server reconfig)
+    pub self_node_id: u16
+    pub config_epoch: u64
+    pub voters: Vec<u16>
+    pub retired: bool
+    pub pending_reconfig_op: u64
 }
 
 /// Normalizes a `Config` (clamping cluster size and guaranteeing `election_timeout_ms > lease_ms`).
@@ -163,6 +170,78 @@ pub fn Replica.new(config: Config) -> Replica {
         recovery_cp_ck: 0u64,
         recovery_entries: [],
         corrupt_op: 0u64,
+        self_node_id: cfg.replica_id.to_u16(),
+        config_epoch: 0u64,
+        voters: GroupMembership.default_for(cfg.cluster_size).voters,
+        retired: false,
+        pending_reconfig_op: 0u64,
+    }
+}
+
+/// Creates a `Replica` bound to physical `self_node_id` and explicit epoch-fenced voter list.
+/// If `self_node_id` is not present in `voters`, the replica starts `retired = true` (non-voting
+/// learner/standby) until promoted via `install_membership` or committed `Reconfig`.
+pub fn Replica.new_with_membership(
+    config: Config,
+    self_node_id: u16,
+    config_epoch: u64,
+    move voters: Vec<u16>,
+) -> Replica {
+    let eff_voters: Vec<u16> = if voters.is_empty() { [self_node_id] } else { move voters }
+    let n = eff_voters.len().to_u8()
+    let found_idx: Option<u8> = for i in 0u64..eff_voters.len() {
+        if eff_voters[i] == self_node_id {
+            break .Some(i.to_u8())
+        }
+    } else {
+        .None
+    }
+    let (rid, is_retired) = match found_idx {
+        .Some(idx) => (idx, false),
+        .None => (n, true),
+    }
+    let cfg = Config {
+        replica_id: rid,
+        cluster_size: n,
+        ..config
+    }
+    let r = Replica.new(cfg)
+    r.self_node_id = self_node_id
+    r.config_epoch = config_epoch
+    r.voters = move eff_voters
+    r.retired = is_retired
+    if is_retired {
+        r.lease_valid_until_ms = 0u64
+    }
+    r
+}
+
+/// Returns the VSR replica index for physical `node_id` inside `r.voters`, or `.None`.
+pub fn Replica.voter_index(r: Replica, node_id: u16) -> Option<u8> {
+    for i in 0u64..r.voters.len() {
+        if r.voters[i] == node_id {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+/// Returns the physical `node_id` for VSR `replica_id`, falling back to `replica_id.to_u16()`.
+pub fn Replica.node_id_for_replica(r: Replica, replica_id: u8) -> Option<u16> {
+    let idx = replica_id.to_u64()
+    if idx < r.voters.len() {
+        .Some(r.voters[idx])
+    } else {
+        .None
+    }
+}
+
+/// Returns the physical `node_id` of the current view's primary replica.
+pub fn Replica.primary_node_id(r: Replica) -> u16 {
+    let p = r.primary()
+    match r.node_id_for_replica(p) {
+        .Some(nid) => nid,
+        .None => p.to_u16(),
     }
 }
 
@@ -214,7 +293,7 @@ pub fn Replica.primary(r: Replica) -> u8 {
 
 /// Returns `true` if this replica is the active primary in `ReplicaStatus.Normal`.
 pub fn Replica.is_primary(r: Replica) -> bool {
-    (r.status is .Normal) && r.primary() == r.config.replica_id
+    !r.retired && (r.status is .Normal) && r.primary() == r.config.replica_id
 }
 
 /// Returns the quorum size required for this group.
@@ -323,7 +402,7 @@ pub fn Replica.propose_client(
     now_ms: u64,
     mut effects: Vec<Effect>,
 ) -> ProposeOutcome fails { ProposeError } {
-    if !(r.status is .Normal) {
+    if r.retired || !(r.status is .Normal) {
         fail ProposeError.NotNormal
     }
     let cur_primary = r.primary()
@@ -612,6 +691,435 @@ pub fn Replica.request_state_transfer(
 }
 
 /// Advances contiguous committed ops on the primary whenever `popcount(ack_mask) >= quorum`.
+/// Finds the smallest view `>= min_view` whose deterministic primary equals `want_primary`.
+priv fn next_view_for_primary(group_id: u16, min_view: u64, cluster_size: u8, want_primary: u8) -> u64 {
+    let n = if cluster_size == 0u8 { 1u64 } else { cluster_size.to_u64() }
+    let v = min_view
+    for _ in 0u64..n {
+        if primary_for_view(group_id, v, cluster_size) == want_primary {
+            return v
+        }
+        v += 1u64
+    }
+    min_view
+}
+
+/// Resizes per-peer tracking arrays to `new_n` entries.
+priv fn resize_peer_arrays(mut r: Replica, new_n: u64, now_ms: u64) {
+    let seen: Vec<u64> = Vec.with_capacity<u64>(new_n)
+    let reported: Vec<u64> = Vec.with_capacity<u64>(new_n)
+    let lease_acks: Vec<u64> = Vec.with_capacity<u64>(new_n)
+    for _ in 0u64..new_n {
+        seen.push(now_ms)
+        reported.push(0u64)
+        lease_acks.push(0u64)
+    }
+    r.peer_last_seen_ms = move seen
+    r.peer_reported_alive = move reported
+    r.peer_lease_ack_ms = move lease_acks
+}
+
+/// Applies a committed single-server membership transition (`new_epoch`, `new_voters`) deterministically.
+priv fn apply_committed_reconfig(
+    mut r: Replica,
+    new_epoch: u64,
+    move new_voters: Vec<u16>,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    if new_epoch <= r.config_epoch || new_voters.is_empty() || new_voters.len() > MAX_CLUSTER_SIZE.to_u64() {
+        return
+    }
+    let old_primary_node = r.primary_node_id()
+    let new_n = new_voters.len().to_u8()
+    r.config_epoch = new_epoch
+    r.voters = move new_voters
+    r.pending_reconfig_op = 0u64
+
+    let my_idx = r.voter_index(r.self_node_id)
+    match my_idx {
+        .Some(idx) => {
+            r.retired = false
+            r.config = Config {
+                replica_id: idx,
+                cluster_size: new_n,
+                ..r.config
+            }
+            resize_peer_arrays(mut r, new_n.to_u64(), now_ms)
+            let floor_v = if r.disk_view > r.view { r.disk_view } else { r.view }
+            let next_v = match r.voter_index(old_primary_node) {
+                .Some(p_idx) => next_view_for_primary(r.config.group_id, floor_v, new_n, p_idx),
+                .None => floor_v,
+            }
+            persist_view_if_higher(mut r, next_v, mut effects)
+            r.view = next_v
+            r.log_view = next_v
+            if next_v > r.voted_view {
+                r.voted_view = next_v
+            }
+            r.status = ReplicaStatus.Normal
+            r.svc_votes_mask = 0u64
+            r.dvc_received_mask = 0u64
+            r.dvc_quorum_won = false
+            r.vc_backoff_shift = 0u64
+            r.view_start_op = r.op
+            r.last_primary_contact_ms = now_ms
+            r.last_quorum_ack_ms = now_ms
+            r.lease_valid_until_ms = if new_n <= 1u8 { std.u64.MAX } else { 0u64 }
+        },
+        .None => {
+            r.retired = true
+            r.config = Config {
+                replica_id: new_n,
+                cluster_size: new_n,
+                ..r.config
+            }
+            r.lease_valid_until_ms = 0u64
+            r.status = ReplicaStatus.Normal
+        },
+    }
+
+    effects.push(Effect.ConfigChanged {
+        group_id: r.config.group_id,
+        config_epoch: r.config_epoch,
+        voters: r.voters.clone(),
+        retired: r.retired,
+    })
+    effects.push(Effect.LeaderChanged {
+        group_id: r.config.group_id,
+        view: r.view,
+        primary: r.primary(),
+    })
+}
+
+/// Checks if a freshly committed entry is an internal `Reconfig` op and applies it.
+/// Returns `true` if membership changed.
+priv fn maybe_apply_reconfig_entry(
+    mut r: Replica,
+    payload: [u8],
+    ts_ms: u64,
+    mut effects: Vec<Effect>,
+) -> bool {
+    if decode_reconfig_payload(payload) is .Some(pair) {
+        let (new_epoch, new_voters) = pair
+        apply_committed_reconfig(mut r, new_epoch, move new_voters, ts_ms, mut effects)
+        true
+    } else {
+        false
+    }
+}
+
+/// Proposes a single-server membership change (`|new_voters Δ old_voters| == 1`) committed
+/// through this group's VSR log (Ongaro §4.1 quorum intersection invariant).
+pub fn Replica.propose_reconfig(
+    mut r: Replica,
+    move new_voters: Vec<u16>,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> u64 fails { ProposeError } {
+    if r.retired || !(r.status is .Normal) {
+        fail ProposeError.NotNormal
+    }
+    let cur_primary = r.primary()
+    if cur_primary != r.config.replica_id {
+        fail ProposeError.NotPrimary { primary_hint: cur_primary }
+    }
+    if r.pending_reconfig_op > r.commit_op {
+        fail ProposeError.ReconfigInFlight
+    }
+    if !GroupMembership.validate_single_step(r.voters.view_of(), new_voters.view_of()) {
+        fail ProposeError.InvalidReconfig
+    }
+    let next_epoch = r.config_epoch + 1u64
+    let payload = encode_reconfig_payload(next_epoch, new_voters.view_of())
+    let empty_keys: [u64; 0] = []
+    let op = r.propose(move payload, empty_keys, 0u64, now_ms, mut effects)?
+    if r.commit_op < op {
+        r.pending_reconfig_op = op
+    }
+    op
+}
+
+/// Installs an authoritative higher-epoch membership + optional checkpoint anchor on a
+/// freshly joining learner or lagging replica.
+pub fn Replica.install_membership(
+    mut r: Replica,
+    new_epoch: u64,
+    move new_voters: Vec<u16>,
+    new_view: u64,
+    cp_op: u64,
+    cp_view: u64,
+    cp_ck: u64,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> bool {
+    if new_epoch < r.config_epoch || new_voters.is_empty() || new_voters.len() > MAX_CLUSTER_SIZE.to_u64() {
+        return false
+    }
+    if cp_op > r.checkpoint_op {
+        r.checkpoint_op = cp_op
+        if cp_view > r.checkpoint_view {
+            r.checkpoint_view = cp_view
+        }
+        r.checkpoint_checksum = cp_ck
+        r.ring.compact_through(cp_op)
+        if r.commit_op < cp_op {
+            r.commit_op = cp_op
+            r.last_committed_checksum = cp_ck
+            r.dkt.release_committed(cp_op)
+        }
+        if r.op < cp_op {
+            r.ring.truncate_above(cp_op)
+            r.client_table.drop_inflight_above(cp_op)
+            r.op = cp_op
+            r.max_buffered_op = cp_op
+            r.last_prepared_checksum = cp_ck
+        }
+    }
+    let new_n = new_voters.len().to_u8()
+    r.config_epoch = new_epoch
+    r.voters = move new_voters
+    r.pending_reconfig_op = 0u64
+    let my_idx = r.voter_index(r.self_node_id)
+    match my_idx {
+        .Some(idx) => {
+            r.retired = false
+            r.config = Config {
+                replica_id: idx,
+                cluster_size: new_n,
+                ..r.config
+            }
+            resize_peer_arrays(mut r, new_n.to_u64(), now_ms)
+            let target_v = if new_view > r.disk_view { new_view } else { r.disk_view }
+            persist_view_if_higher(mut r, target_v, mut effects)
+            r.view = target_v
+            r.log_view = target_v
+            if target_v > r.voted_view {
+                r.voted_view = target_v
+            }
+            r.status = ReplicaStatus.Normal
+            r.svc_votes_mask = 0u64
+            r.dvc_received_mask = 0u64
+            r.dvc_quorum_won = false
+            r.vc_backoff_shift = 0u64
+            r.view_start_op = r.op
+            r.last_primary_contact_ms = now_ms
+            r.last_quorum_ack_ms = now_ms
+            r.lease_valid_until_ms = if new_n <= 1u8 { std.u64.MAX } else { 0u64 }
+        },
+        .None => {
+            r.retired = true
+            r.config = Config {
+                replica_id: new_n,
+                cluster_size: new_n,
+                ..r.config
+            }
+            r.lease_valid_until_ms = 0u64
+            r.status = ReplicaStatus.Normal
+        },
+    }
+    effects.push(Effect.ConfigChanged {
+        group_id: r.config.group_id,
+        config_epoch: r.config_epoch,
+        voters: r.voters.clone(),
+        retired: r.retired,
+    })
+    effects.push(Effect.LeaderChanged {
+        group_id: r.config.group_id,
+        view: r.view,
+        primary: r.primary(),
+    })
+    true
+}
+
+/// Gracefully transfers primary leadership from this replica to `target_replica` in 1 RTT
+/// by immediately initiating a targeted `StartViewChange` for the next view led by `target_replica`.
+pub fn Replica.transfer_leadership(
+    mut r: Replica,
+    target_replica: u8,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> bool {
+    if !r.is_primary()
+        || r.config.cluster_size <= 1u8
+        || target_replica >= r.config.cluster_size
+        || target_replica == r.config.replica_id
+    {
+        return false
+    }
+    let target_v = next_view_for_primary(
+        r.config.group_id,
+        r.view + 1u64,
+        r.config.cluster_size,
+        target_replica,
+    )
+    r.lease_valid_until_ms = 0u64
+    start_view_change(mut r, target_v, now_ms, mut effects)
+    true
+}
+
+/// Gracefully transfers primary leadership to physical `target_node_id` if it is a current voter.
+pub fn Replica.transfer_leadership_to_node(
+    mut r: Replica,
+    target_node_id: u16,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> bool {
+    let .Some(target_rep) = r.voter_index(target_node_id) else {
+        return false
+    }
+    r.transfer_leadership(target_rep, now_ms, mut effects)
+}
+
+/// Restores durable local disk state (`disk_view`, `config_epoch`, `voters`, checkpoint anchor,
+/// and durable WAL tail entries) during cold restart before rejoining the network.
+pub fn Replica.restore_from_disk(
+    mut r: Replica,
+    disk_view: u64,
+    config_epoch: u64,
+    move voters: Vec<u16>,
+    cp_op: u64,
+    cp_view: u64,
+    cp_ck: u64,
+    committed_up_to: u64,
+    move entries: Vec<LogEntry>,
+    now_ms: u64,
+) {
+    if !voters.is_empty() && voters.len() <= MAX_CLUSTER_SIZE.to_u64() {
+        let new_n = voters.len().to_u8()
+        r.config_epoch = config_epoch
+        r.voters = move voters
+        match r.voter_index(r.self_node_id) {
+            .Some(idx) => {
+                r.retired = false
+                r.config = Config {
+                    replica_id: idx,
+                    cluster_size: new_n,
+                    ..r.config
+                }
+                resize_peer_arrays(mut r, new_n.to_u64(), now_ms)
+            },
+            .None => {
+                r.retired = true
+                r.config = Config {
+                    replica_id: new_n,
+                    cluster_size: new_n,
+                    ..r.config
+                }
+            },
+        }
+    }
+    let base_v = if disk_view > cp_view { disk_view } else { cp_view }
+    r.disk_view = base_v
+    r.view = base_v
+    r.log_view = base_v
+    r.voted_view = base_v
+    r.checkpoint_op = cp_op
+    r.checkpoint_view = cp_view
+    r.checkpoint_checksum = cp_ck
+    r.ring.compact_through(cp_op)
+    r.op = cp_op
+    r.max_buffered_op = cp_op
+    r.commit_op = cp_op
+    r.last_prepared_checksum = cp_ck
+    r.last_committed_checksum = cp_ck
+    r.last_primary_contact_ms = now_ms
+    r.last_quorum_ack_ms = now_ms
+
+    let self_bit = replica_bit(r.config.replica_id)
+    for e in move entries {
+        let e_op = e.op
+        if e_op <= r.op {
+            continue
+        }
+        if e_op != r.op + 1u64 || e.parent_checksum != r.last_prepared_checksum {
+            break
+        }
+        if !verify_entry_checksum(r.config.group_id, e) {
+            break
+        }
+        let e_view = e.view
+        let e_ck = e.checksum
+        let e_cid = e.client_id
+        let e_req = e.client_req_id
+        let is_committed = e_op <= committed_up_to || r.config.cluster_size <= 1u8
+        let payload_copy = if is_committed { e.payload.clone() } else { [] }
+        let e_ts = e.leader_ts_ms
+        if !r.ring.can_accept(e_op, r.commit_op) {
+            break
+        }
+        r.ring.put_prepared(move e, self_bit, true)
+        r.op = e_op
+        r.max_buffered_op = e_op
+        r.last_prepared_checksum = e_ck
+        if e_view > r.view {
+            r.view = e_view
+            r.disk_view = e_view
+            r.voted_view = e_view
+        }
+        if e_view > r.log_view {
+            r.log_view = e_view
+        }
+        if is_committed {
+            let _ = r.ring.mark_committed(e_op)
+            r.commit_op = e_op
+            r.last_committed_checksum = e_ck
+            r.client_table.record_committed(e_cid, e_req, e_op, [])
+            let dummy_fx: Vec<Effect> = []
+            let _ = maybe_apply_reconfig_entry(mut r, payload_copy.view_of(), e_ts, mut dummy_fx)
+        } else {
+            r.client_table.record_inflight(e_cid, e_req, e_op)
+        }
+    }
+    r.view_start_op = r.op
+    if r.config.cluster_size <= 1u8 && !r.retired {
+        r.lease_valid_until_ms = std.u64.MAX
+    }
+}
+
+priv fn message_sender_replica(msg: Message) -> u8 {
+    match msg {
+        Message.Prepare { from, .. } => from,
+        Message.PrepareOk { from, .. } => from,
+        Message.Commit { from, .. } => from,
+        Message.HeartbeatOk { from, .. } => from,
+        Message.RequestPrepare { from, .. } => from,
+        Message.StartViewChange { from, .. } => from,
+        Message.DoViewChange { from, .. } => from,
+        Message.StartView { from, .. } => from,
+        Message.GetState { from, .. } => from,
+        Message.NewState { from, .. } => from,
+        Message.Recovery { from, .. } => from,
+        Message.RecoveryResponse { from, .. } => from,
+    }
+}
+
+/// Epoch-fenced entry point: drops stale-epoch messages, requests config sync on newer epochs,
+/// and delegates matching-epoch messages to `Replica.on_message`.
+pub fn Replica.on_envelope(
+    mut r: Replica,
+    move env: Envelope,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    if env.config_epoch < r.config_epoch {
+        return
+    }
+    if env.config_epoch > r.config_epoch {
+        let from_rep = message_sender_replica(env.msg)
+        effects.push(Effect.NeedConfig {
+            group_id: r.config.group_id,
+            from_replica: from_rep,
+            target_epoch: env.config_epoch,
+        })
+        return
+    }
+    if r.retired {
+        return
+    }
+    r.on_message(move env.msg, now_ms, mut effects)
+}
+
 priv fn advance_primary_commits(mut r: Replica, mut effects: Vec<Effect>) {
     let q = r.quorum()
     while r.commit_op < r.op {
@@ -638,7 +1146,17 @@ priv fn advance_primary_commits(mut r: Replica, mut effects: Vec<Effect>) {
             r.commit_op = next_c
             r.dkt.release_committed(r.commit_op)
             r.client_table.record_committed(committed.client_id, committed.client_req_id, next_c, [])
+            let reconfig_payload = if decode_reconfig_payload(committed.payload.view_of()).is_some() {
+                committed.payload.clone()
+            } else {
+                []
+            }
+            let e_ts = committed.leader_ts_ms
             effects.push(Effect.Commit { entry: move committed })
+            if !reconfig_payload.is_empty() {
+                let _ = maybe_apply_reconfig_entry(mut r, reconfig_payload.view_of(), e_ts, mut effects)
+                return
+            }
         } else {
             return
         }
@@ -662,7 +1180,17 @@ priv fn advance_backup_commits(mut r: Replica, target_commit_op: u64, mut effect
             r.commit_op = next_c
             r.dkt.release_committed(r.commit_op)
             r.client_table.record_committed(committed.client_id, committed.client_req_id, next_c, [])
+            let reconfig_payload = if decode_reconfig_payload(committed.payload.view_of()).is_some() {
+                committed.payload.clone()
+            } else {
+                []
+            }
+            let e_ts = committed.leader_ts_ms
             effects.push(Effect.Commit { entry: move committed })
+            if !reconfig_payload.is_empty() {
+                let _ = maybe_apply_reconfig_entry(mut r, reconfig_payload.view_of(), e_ts, mut effects)
+                return
+            }
         } else {
             return
         }
@@ -1236,7 +1764,7 @@ priv fn maybe_send_do_view_change(mut r: Replica, now_ms: u64, mut effects: Vec<
 /// view-change timeout, PAR repair retries, and §4.3 recovery retries).
 pub fn Replica.on_tick(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>) {
     let n = r.config.cluster_size
-    if n <= 1u8 {
+    if r.retired || n <= 1u8 {
         return
     }
 
@@ -2136,7 +2664,10 @@ pub fn Replica.on_message(
                 {
                     return
                 }
-                if !r.is_primary() && now_ms < r.last_primary_contact_ms + r.config.election_timeout_ms {
+                if !r.is_primary()
+                    && from != r.primary()
+                    && now_ms < r.last_primary_contact_ms + r.config.election_timeout_ms
+                {
                     return
                 }
             }

@@ -31,6 +31,36 @@ pub fn MultiVsr.new(
     MultiVsr { router, replica_id, groups }
 }
 
+/// Initializes a `MultiVsr` node with explicit per-group physical voter sets `group_voters`
+/// (supporting dynamic `3 <-> 6+` clusters where `self_node_id` may be a voter on only a subset
+/// of groups or join blank as a non-voting learner).
+pub fn MultiVsr.new_with_memberships(
+    self_node_id: u16,
+    group_voters: [Vec<u16>],
+    num_cores: u16,
+    commit_mode: CommitMode,
+) -> MultiVsr {
+    let g_count = if group_voters.len() == 0u64 { 1u64 } else { group_voters.len() }
+    let rf_nodes: u8 = if group_voters.len() > 0u64 && group_voters[0u64].len() > 0u64 {
+        group_voters[0u64].len().to_u8()
+    } else {
+        1u8
+    }
+    let router = ClusterRouter.new(g_count.to_u16(), num_cores, rf_nodes)
+    let groups: Vec<Replica> = Vec.with_capacity<Replica>(g_count)
+    for g in 0u64..g_count {
+        let vs: Vec<u16> = if g < group_voters.len() { group_voters[g].clone() } else { [self_node_id] }
+        let cfg = Config {
+            group_id: g.to_u16(),
+            replica_id: 0u8,
+            cluster_size: if vs.is_empty() { 1u8 } else { vs.len().to_u8() },
+            commit_mode,
+        }
+        groups.push(Replica.new_with_membership(cfg, self_node_id, 0u64, move vs))
+    }
+    MultiVsr { router, replica_id: self_node_id.to_u8(), groups }
+}
+
 /// Returns the number of consensus groups hosted by this node.
 pub fn MultiVsr.group_count(m: MultiVsr) -> u16 {
     m.router.num_groups
@@ -137,6 +167,63 @@ pub fn MultiVsr.on_tick(mut m: MultiVsr, now_ms: u64, mut effects: Vec<Effect>) 
     for i in 0u64..m.groups.len() {
         m.groups[i].on_tick(now_ms, mut effects)
     }
+}
+
+/// Routes an epoch-fenced `Envelope` to its owning group's `Replica`.
+pub fn MultiVsr.on_envelope(
+    mut m: MultiVsr,
+    move env: Envelope,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    let gid: u16 = match env.msg {
+        Message.Prepare { group_id, .. } => group_id,
+        Message.PrepareOk { group_id, .. } => group_id,
+        Message.Commit { group_id, .. } => group_id,
+        Message.HeartbeatOk { group_id, .. } => group_id,
+        Message.RequestPrepare { group_id, .. } => group_id,
+        Message.StartViewChange { group_id, .. } => group_id,
+        Message.DoViewChange { group_id, .. } => group_id,
+        Message.StartView { group_id, .. } => group_id,
+        Message.GetState { group_id, .. } => group_id,
+        Message.NewState { group_id, .. } => group_id,
+        Message.Recovery { group_id, .. } => group_id,
+        Message.RecoveryResponse { group_id, .. } => group_id,
+    }
+    let idx = gid.to_u64()
+    if idx < m.groups.len() {
+        m.groups[idx].on_envelope(move env, now_ms, mut effects)
+    }
+}
+
+/// Proposes a single-server membership change (`|new Δ old| == 1`) on `group_id`.
+pub fn MultiVsr.propose_reconfig(
+    mut m: MultiVsr,
+    group_id: u16,
+    move new_voters: Vec<u16>,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> u64 fails { ProposeError } {
+    let idx = group_id.to_u64()
+    if idx >= m.groups.len() {
+        fail ProposeError.InvalidReconfig
+    }
+    m.groups[idx].propose_reconfig(move new_voters, now_ms, mut effects)?
+}
+
+/// Gracefully transfers primary leadership of `group_id` to `target_node_id` (a current voter).
+pub fn MultiVsr.transfer_leadership(
+    mut m: MultiVsr,
+    group_id: u16,
+    target_node_id: u16,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) -> bool {
+    let idx = group_id.to_u64()
+    if idx >= m.groups.len() {
+        return false
+    }
+    m.groups[idx].transfer_leadership_to_node(target_node_id, now_ms, mut effects)
 }
 
 /// Delivers a local WAL durability notification to `group_id`.

@@ -450,7 +450,9 @@ priv fn sim_apply_effects(mut sim: SimCluster, from_rid: u8, move effects: Vec<E
                     })
                 }
             },
-            Effect.LeaderChanged { .. } => {},
+            Effect.LeaderChanged { .. }
+            | Effect.ConfigChanged { .. }
+            | Effect.NeedConfig { .. } => {},
         }
     }
 }

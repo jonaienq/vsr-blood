@@ -397,3 +397,35 @@ pub fn decode_message(buf: [u8]) -> (Message, u64) fails { WireError } {
     }
     (move msg, total)
 }
+
+/// Encodes an epoch-fenced `Envelope` (`ENVELOPE_WIRE_MAGIC`, `config_epoch:u64`, inner `Message`).
+pub fn encode_envelope(env: Envelope, mut out: std.bytes.Bytes) fails { WireError } {
+    let start = out.len()
+    out.push_u32_le(ENVELOPE_WIRE_MAGIC)
+    out.push_u64_le(env.config_epoch)
+    match try encode_message(env.msg, mut out) {
+        .Ok(_) => {},
+        .Err(e) => {
+            out.truncate(start)
+            fail e
+        },
+    }
+}
+
+/// Decodes an epoch-fenced `Envelope` (accepts both `"VSRE"` envelopes and legacy `"VSRB"` frames as epoch 0).
+pub fn decode_envelope(buf: [u8]) -> (Envelope, u64) fails { WireError } {
+    if buf.len() < 4u64 {
+        fail WireError.Truncated
+    }
+    let magic = std.bytes.load_u32_le(buf, 0u64)
+    if magic == ENVELOPE_WIRE_MAGIC {
+        if buf.len() < 12u64 + WIRE_HEADER_BYTES {
+            fail WireError.Truncated
+        }
+        let config_epoch = std.bytes.load_u64_le(buf, 4u64)
+        let (msg, used) = decode_message(buf[12u64..])?
+        return (Envelope { config_epoch, msg: move msg }, 12u64 + used)
+    }
+    let (msg, used) = decode_message(buf)?
+    (Envelope { config_epoch: 0u64, msg: move msg }, used)
+}
