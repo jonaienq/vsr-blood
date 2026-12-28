@@ -27,6 +27,10 @@ pub const MAX_FRAME_BYTES: u64 = 4_194_304u64
 /// Maximum log tail entries shipped inline inside one DoViewChange / StartView / NewState message.
 pub const MAX_VIEW_CHANGE_TAIL: u64 = 256u64
 
+/// Byte budget for a single DoViewChange / StartView / NewState / RecoveryResponse entry vector
+/// so large values never exceed `MAX_FRAME_BYTES` (4 MiB) and stall view change.
+pub const MAX_VIEW_CHANGE_TAIL_BYTES: u64 = 2_097_152u64
+
 /// Maximum exponential backoff multiplier for view-change retry timeouts.
 pub const MAX_VC_BACKOFF_SHIFT: u64 = 3u64
 
@@ -142,6 +146,7 @@ pub enum Message {
         commit_op: u64
         from: u8
         alive_mask: u64
+        sent_at_ms: u64
     },
     HeartbeatOk {
         group_id: u16
@@ -149,6 +154,7 @@ pub enum Message {
         commit_op: u64
         from: u8
         alive_mask: u64
+        sent_at_ms: u64
     },
     RequestPrepare {
         group_id: u16

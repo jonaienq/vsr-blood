@@ -245,7 +245,7 @@ pub fn PrepareRing.clear_all(mut r: PrepareRing) {
     }
 }
 
-/// Collects up to `max_entries` contiguous entries in `[from_op, high_op]`.
+/// Collects up to `max_entries` contiguous entries in `[from_op, high_op]` bounded by `MAX_VIEW_CHANGE_TAIL_BYTES`.
 pub fn PrepareRing.collect_range(
     r: PrepareRing,
     from_op: u64,
@@ -262,8 +262,14 @@ pub fn PrepareRing.collect_range(
     }
     let cur = start
     let taken: u64 = 0u64
+    let bytes: u64 = 0u64
     while cur <= high_op && taken < max_entries {
         if r.clone_entry(cur) is .Some(entry) {
+            let cost = 64u64 + entry.payload.len()
+            if taken > 0u64 && bytes + cost > MAX_VIEW_CHANGE_TAIL_BYTES {
+                break
+            }
+            bytes += cost
             out.push(move entry)
             taken += 1u64
         } else {
@@ -274,7 +280,8 @@ pub fn PrepareRing.collect_range(
     out
 }
 
-/// Collects up to `max_entries` trailing entries ending at `high_op` (for DoViewChange/StartView).
+/// Collects up to `max_entries` trailing entries ending at `high_op`, bounded by `MAX_VIEW_CHANGE_TAIL_BYTES`
+/// so large values never exceed `MAX_FRAME_BYTES` and stall view change.
 pub fn PrepareRing.collect_tail(
     r: PrepareRing,
     from_op: u64,
@@ -291,7 +298,34 @@ pub fn PrepareRing.collect_tail(
     } else {
         1u64
     }
-    let start = if min_start > window_start { min_start } else { window_start }
+    let earliest = if min_start > window_start { min_start } else { window_start }
+    if earliest > high_op {
+        return out
+    }
+    // Scan backwards from `high_op` to find the widest suffix that fits within the wire byte budget.
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    let start = high_op + 1u64
+    let scan = high_op
+    loop {
+        let idx = r.slot_index(scan)
+        if r.slots[idx].op == scan
+            && !(r.slots[idx].state is .Empty)
+            && !(r.slots[idx].state is .Corrupted)
+        {
+            let cost = 64u64 + r.slots[idx].payload.len()
+            if count > 0u64 && bytes + cost > MAX_VIEW_CHANGE_TAIL_BYTES {
+                break
+            }
+            bytes += cost
+            count += 1u64
+            start = scan
+        }
+        if scan <= earliest {
+            break
+        }
+        scan -= 1u64
+    }
     if start > high_op {
         return out
     }

@@ -552,7 +552,7 @@ test "proto_reordered_prepare_during_state_transfer" {
     )
     assert b.op == 5u64
     assert b.commit_op == 4u64
-    b.on_message(Message.Commit { group_id: 0u16, view: 0u64, commit_op: 5u64, from: 0u8, alive_mask: 7u64 }, 25u64, mut eff)
+    b.on_message(Message.Commit { group_id: 0u16, view: 0u64, commit_op: 5u64, from: 0u8, alive_mask: 7u64, sent_at_ms: 25u64 }, 25u64, mut eff)
     assert b.commit_op == 5u64
 }
 

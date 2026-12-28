@@ -170,8 +170,8 @@ test "wire_roundtrip_all_messages_and_fail_closed_rejects" {
     let msgs: Vec<Message> = [
         Message.Prepare { group_id: 2u16, view: 0u64, from: 0u8, commit_op: 0u64, entry: e.clone() },
         Message.PrepareOk { group_id: 2u16, view: 0u64, op: 1u64, from: 1u8, checksum: ck },
-        Message.Commit { group_id: 2u16, view: 0u64, commit_op: 1u64, from: 0u8, alive_mask: 7u64 },
-        Message.HeartbeatOk { group_id: 2u16, view: 0u64, commit_op: 1u64, from: 2u8, alive_mask: 7u64 },
+        Message.Commit { group_id: 2u16, view: 0u64, commit_op: 1u64, from: 0u8, alive_mask: 7u64, sent_at_ms: 500u64 },
+        Message.HeartbeatOk { group_id: 2u16, view: 0u64, commit_op: 1u64, from: 2u8, alive_mask: 7u64, sent_at_ms: 500u64 },
         Message.RequestPrepare { group_id: 2u16, view: 0u64, op: 1u64, from: 2u8 },
         Message.StartViewChange { group_id: 2u16, new_view: 1u64, from: 1u8, alive_mask: 6u64 },
         Message.DoViewChange { group_id: 2u16, new_view: 1u64, log_view: 0u64, op: 1u64, commit_op: 1u64, from: 1u8, entries: [e.clone()] },

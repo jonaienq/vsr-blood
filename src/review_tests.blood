@@ -1,0 +1,303 @@
+namespace vsr
+
+priv fn rv_fill(mut sim: SimCluster, p: u8, n: u64, base: u64) {
+    for i in 0u64..n {
+        let kh: [u64; 1] = [base + i]
+        let _ = sim.propose_on(p, std.bytes.of_str("w${base + i}"), kh, base + i)
+        sim.step(1u64)
+    }
+}
+
+/// R1: single primary crash while the next primary lags by > MAX_VIEW_CHANGE_TAIL ops.
+test "review_r1_lagging_new_primary_preserves_acked_ops" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(1u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 20u64, 1u64)
+    sim.run_steps(5u64, 5u64)
+    sim.set_link(0u8, 1u8, false)
+    rv_fill(mut sim, 0u8, 200u64, 100u64)
+    for i in 0u64..200u64 {
+        let kh: [u64; 1] = [5000u64 + i]
+        let _ = sim.propose_on(0u8, std.bytes.of_str("x$i"), kh, 5000u64 + i)
+    }
+    sim.run_steps(3u64, 1u64)
+    let acked = sim.replicas[0u64].commit_op
+    sim.set_crashed(0u8, true)
+    sim.run_steps(100u64, 15u64)
+    let .Some(np) = sim.find_primary() else {
+        assert false
+        return
+    }
+    assert sim.replicas[np.to_u64()].op >= acked
+    assert sim.replicas[np.to_u64()].commit_op >= acked
+    assert sim.verify_invariants()
+}
+
+/// R1b: next primary lags > 256 ops behind over just a few ms when primary crashes.
+test "review_r1b_lag_few_ms_preserves_acked_ops" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(1u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 100u64, 1u64)
+    sim.set_link(0u8, 1u8, false)
+    for i in 0u64..400u64 {
+        let kh: [u64; 1] = [5000u64 + i]
+        let _ = sim.propose_on(0u8, std.bytes.of_str("x$i"), kh, 5000u64 + i)
+    }
+    sim.run_steps(4u64, 1u64)
+    let acked = sim.replicas[0u64].commit_op
+    sim.set_crashed(0u8, true)
+    sim.run_steps(200u64, 10u64)
+    let .Some(np) = sim.find_primary() else {
+        assert false
+        return
+    }
+    assert sim.replicas[np.to_u64()].op >= acked
+    assert sim.replicas[np.to_u64()].commit_op >= acked
+    assert sim.verify_invariants()
+}
+
+/// R2: blank backup restart after > 1,024 ops (ring wrap) triggers checkpoint sync cleanly.
+test "review_r2_blank_restart_after_ring_wrap" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(2u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 1500u64, 1u64)
+    sim.run_steps(10u64, 10u64)
+    let acked = sim.replicas[0u64].commit_op
+    let cfg = sim.replicas[1u64].config
+    let _ = std.mem.replace(mut sim.replicas[1u64], Replica.new(cfg))
+    sim.committed_logs[1u64].clear()
+    sim.prev_commit_op[1u64] = 0u64
+    sim.run_steps(500u64, 2u64)
+    assert sim.replicas[1u64].commit_op >= acked
+    sim.set_crashed(0u8, true)
+    sim.run_steps(100u64, 15u64)
+    let .Some(np) = sim.find_primary() else {
+        assert false
+        return
+    }
+    assert sim.replicas[np.to_u64()].op >= acked
+    assert sim.verify_invariants()
+}
+
+/// R2b: VSR §4.3 volatile recovery after ring wrap without prior manual checkpoints.
+test "review_r2b_recover_after_ring_wrap" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(2u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 1500u64, 1u64)
+    sim.run_steps(10u64, 10u64)
+    let acked = sim.replicas[0u64].commit_op
+    sim.reboot_volatile(1u8, 77u64)
+    sim.run_steps(500u64, 2u64)
+    assert sim.replicas[1u64].status is .Normal
+    assert sim.replicas[1u64].commit_op == acked
+    assert sim.verify_invariants()
+}
+
+/// R3: fast blank restart of the primary itself (< election timeout) deposes and recovers cleanly.
+test "review_r3_fast_blank_primary_restart" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(3u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 50u64, 1u64)
+    sim.run_steps(10u64, 10u64)
+    sim.set_crashed(0u8, true)
+    sim.run_steps(10u64, 10u64)
+    let cfg = sim.replicas[0u64].config
+    let _ = std.mem.replace(mut sim.replicas[0u64], Replica.new(cfg))
+    sim.committed_logs[0u64].clear()
+    sim.prev_commit_op[0u64] = 0u64
+    sim.set_crashed(0u8, false)
+    sim.run_steps(500u64, 10u64)
+    assert sim.replicas[0u64].commit_op >= 50u64
+    assert sim.verify_invariants()
+}
+
+/// R4: Raft Figure-8 scenario (`log_view` set on entering every view preserves committed ops).
+test "review_r4_figure8_commit_preserved" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(4u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 5u64, 1u64)
+    sim.run_steps(10u64, 10u64)
+    let kh: [u64; 1] = [1u64]
+    sim.isolate_node(0u8)
+    let _ = sim.propose_on(0u8, std.bytes.of_str("A"), kh, 600u64)
+    let g: u64 = 0u64
+    while !sim.replicas[1u64].is_primary() && g < 400u64 {
+        sim.step(5u64)
+        g += 1u64
+    }
+    sim.step(2u64)
+    sim.step(2u64)
+    sim.isolate_node(1u8)
+    let _ = sim.propose_on(1u8, std.bytes.of_str("B"), kh, 601u64)
+    sim.set_bidir_link(0u8, 2u8, true)
+    g = 0u64
+    while sim.replicas[0u64].commit_op < 6u64 && sim.replicas[2u64].commit_op < 6u64 && g < 2000u64 {
+        sim.step(5u64)
+        g += 1u64
+    }
+    // View 2 enters cleanly with node 2's log_view=1 winning; commit a new op 6 under view 2.
+    let .Some(p2) = sim.find_primary() else {
+        assert false
+        return
+    }
+    let _ = sim.propose_on(p2, std.bytes.of_str("C"), kh, 602u64)
+    sim.run_steps(50u64, 5u64)
+    assert sim.replicas[0u64].commit_op >= 6u64 || sim.replicas[2u64].commit_op >= 6u64
+    let p = if sim.replicas[0u64].is_primary() { 0u8 } else { 2u8 }
+    let q = if p == 0u8 { 2u8 } else { 0u8 }
+    sim.set_crashed(p, true)
+    sim.set_bidir_link(1u8, q, true)
+    sim.run_steps(400u64, 10u64)
+    assert sim.prefix_agreement_violations == 0u64
+    assert sim.verify_invariants()
+}
+
+/// R5: rejoin in same view keeps already-PrepareOk'd suffix instead of dropping acked ops.
+test "review_r5_rejoin_keeps_same_view_acked_suffix" {
+    let cfg = Config { group_id: 0u16, replica_id: 1u8, cluster_size: 3u8 }
+    let pcfg = Config { group_id: 0u16, replica_id: 0u8, cluster_size: 3u8 }
+    let p = Replica.new(pcfg)
+    let b = Replica.new(cfg)
+    let kh: [u64; 1] = [1u64]
+    let fx: Vec<Effect> = []
+    let _ = try p.propose(std.bytes.of_str("X"), kh, 1u64, 1000u64, mut fx)
+    let bfx: Vec<Effect> = []
+    for e in move fx {
+        if e is Effect.Send { to, msg } {
+            if to == 1u8 {
+                b.on_message(move msg, 1000u64, mut bfx)
+            }
+        }
+    }
+    for e in move bfx {
+        if e is Effect.Send { to: _, msg } {
+            let o: Vec<Effect> = []
+            p.on_message(move msg, 1001u64, mut o)
+        }
+    }
+    assert p.commit_op == 1u64
+    let t: Vec<Effect> = []
+    b.on_tick(1300u64, mut t)
+    b.on_message(
+        Message.Commit { group_id: 0u16, view: 0u64, commit_op: 0u64, from: 0u8, alive_mask: 3u64, sent_at_ms: 1300u64 },
+        1301u64,
+        mut t,
+    )
+    assert b.op == 1u64
+}
+
+/// R6: deposed primary with divergent uncommitted suffix discards it instead of phantom-committing.
+test "review_r6_deposed_primary_no_phantom_commit" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(6u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 20u64, 1u64)
+    sim.run_steps(10u64, 10u64)
+    sim.isolate_node(0u8)
+    for i in 0u64..5u64 {
+        let kh: [u64; 1] = [700u64 + i]
+        let _ = sim.propose_on(0u8, std.bytes.of_str("DIVERGENT$i"), kh, 700u64 + i)
+    }
+    sim.run_steps(100u64, 10u64)
+    let q: u8 = if sim.replicas[1u64].is_primary() { 1u8 } else { 2u8 }
+    rv_fill(mut sim, q, 500u64, 2000u64)
+    sim.run_steps(10u64, 10u64)
+    sim.heal_all_links()
+    sim.run_steps(300u64, 10u64)
+    assert sim.prefix_agreement_violations == 0u64
+    assert sim.verify_invariants()
+    assert sim.replicas[0u64].commit_op == sim.replicas[q.to_u64()].commit_op
+}
+
+/// R7: view change with 300 x 20 KiB values stays within 4 MiB wire frames and elects a new primary.
+test "review_r7_large_values_view_change_succeeds" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(7u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    for i in 0u64..300u64 {
+        let kh: [u64; 1] = [i]
+        let _ = sim.propose_on(0u8, Vec.filled<u8>(20480u64, 65u8), kh, i + 1u64)
+        sim.step(1u64)
+    }
+    sim.run_steps(10u64, 10u64)
+    let acked = sim.replicas[0u64].commit_op
+    sim.set_crashed(0u8, true)
+    sim.run_steps(400u64, 10u64)
+    let .Some(np) = sim.find_primary() else {
+        assert false
+        return
+    }
+    assert sim.replicas[np.to_u64()].op >= acked
+    assert sim.verify_invariants()
+}
+
+/// R8: blank restarted ex-primary proposing before hearing new view never commits phantom entry.
+test "review_r8_blank_primary_no_phantom_commit" {
+    let f = FaultConfig { min_delay_ms: 1u64, max_delay_ms: 1u64 }
+    let sim = SimCluster.new(8u64, 0u16, 3u8, CommitMode.QuorumRam, f)
+    sim.run_steps(10u64, 10u64)
+    rv_fill(mut sim, 0u8, 1500u64, 1u64)
+    sim.set_crashed(0u8, true)
+    sim.run_steps(100u64, 10u64)
+    let cfg = sim.replicas[0u64].config
+    let _ = std.mem.replace(mut sim.replicas[0u64], Replica.new(cfg))
+    sim.committed_logs[0u64].clear()
+    sim.prev_commit_op[0u64] = 0u64
+    sim.set_crashed(0u8, false)
+    let kh: [u64; 1] = [1u64]
+    let _ = sim.propose_on(0u8, std.bytes.of_str("PHANTOM"), kh, 4242u64)
+    sim.run_steps(200u64, 5u64)
+    let ph = sim.committed_logs[0u64].len() > 0u64
+        && std.bytes.eq(sim.committed_logs[0u64][0u64].payload.view_of(), b"PHANTOM")
+    assert !ph
+    assert sim.prefix_agreement_violations == 0u64
+    assert sim.verify_invariants()
+}
+
+/// Read safety: delayed HeartbeatOk does not extend lease past original `sent_at_ms + lease_ms`.
+test "review_read_safety_lease_anchors_at_sent_at_ms" {
+    let cfg = Config {
+        group_id: 0u16,
+        replica_id: 0u8,
+        cluster_size: 3u8,
+        election_timeout_ms: 250u64,
+        lease_ms: 100u64,
+    }
+    let p = Replica.new(cfg)
+    let eff: Vec<Effect> = []
+    // Heartbeat sent at t=100ms, ack arrives delayed at t=210ms (> 100+100=200ms).
+    p.on_message(
+        Message.HeartbeatOk {
+            group_id: 0u16,
+            view: 0u64,
+            commit_op: 0u64,
+            from: 1u8,
+            alive_mask: 7u64,
+            sent_at_ms: 100u64,
+        },
+        210u64,
+        mut eff,
+    )
+    assert p.check_read(42u64, 210u64) is .LeaseExpired
+    // Fresh heartbeat sent at t=180ms, ack arrives at t=210ms -> valid until 280ms!
+    p.on_message(
+        Message.HeartbeatOk {
+            group_id: 0u16,
+            view: 0u64,
+            commit_op: 0u64,
+            from: 1u8,
+            alive_mask: 7u64,
+            sent_at_ms: 180u64,
+        },
+        210u64,
+        mut eff,
+    )
+    assert p.check_read(42u64, 210u64) is .Allowed
+    assert p.check_read(42u64, 280u64) is .LeaseExpired
+}

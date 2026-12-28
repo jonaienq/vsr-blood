@@ -42,6 +42,7 @@ pub struct Replica {
     priv peer_lease_ack_ms: Vec<u64>
     priv lease_not_before_ms: u64
     priv lease_valid_until_ms: u64
+    priv view_start_op: u64
 
     // Bounded view-change state with exponential backoff
     priv voted_view: u64
@@ -51,7 +52,12 @@ pub struct Replica {
     priv dvc_best_log_view: u64
     priv dvc_best_op: u64
     priv dvc_best_commit_op: u64
+    priv dvc_best_from: u8
     priv dvc_best_entries: Vec<LogEntry>
+    priv dvc_quorum_won: bool
+    priv dvc_win_op: u64
+    priv dvc_win_commit: u64
+    priv dvc_win_source: u8
     priv last_vc_attempt_ms: u64
     pub vc_backoff_shift: u64
 
@@ -130,6 +136,7 @@ pub fn Replica.new(config: Config) -> Replica {
         peer_lease_ack_ms: lease_acks,
         lease_not_before_ms: 0u64,
         lease_valid_until_ms: init_lease_until,
+        view_start_op: 0u64,
         voted_view: 0u64,
         svc_votes_mask: 0u64,
         dvc_received_mask: 0u64,
@@ -137,7 +144,12 @@ pub fn Replica.new(config: Config) -> Replica {
         dvc_best_log_view: 0u64,
         dvc_best_op: 0u64,
         dvc_best_commit_op: 0u64,
+        dvc_best_from: cfg.replica_id,
         dvc_best_entries: [],
+        dvc_quorum_won: false,
+        dvc_win_op: 0u64,
+        dvc_win_commit: 0u64,
+        dvc_win_source: cfg.replica_id,
         last_vc_attempt_ms: 0u64,
         vc_backoff_shift: 0u64,
         recovery_nonce: 0u64,
@@ -281,6 +293,11 @@ pub fn Replica.check_read(r: Replica, key_hash: u64, now_ms: u64) -> ReadGate {
         if now_ms < r.lease_not_before_ms || now_ms >= r.lease_valid_until_ms {
             return ReadGate.LeaseExpired
         }
+        // After a view change, DKT was cleared; block reads until all ops carried into
+        // this view have committed so a newly elected primary can never serve stale reads.
+        if r.commit_op < r.view_start_op {
+            return ReadGate.FenceOnOp { op: r.view_start_op }
+        }
     }
     let dirty = r.dkt.dirty_op(key_hash, r.commit_op)
     if dirty > 0u64 {
@@ -313,7 +330,7 @@ pub fn Replica.propose_client(
     if cur_primary != r.config.replica_id {
         fail ProposeError.NotPrimary { primary_hint: cur_primary }
     }
-    if payload.len() > MAX_FRAME_BYTES {
+    if payload.len() > MAX_FRAME_BYTES - 256u64 {
         fail ProposeError.PayloadTooLarge
     }
 
@@ -520,6 +537,24 @@ pub fn Replica.install_checkpoint(
         && r.checkpoint_op >= r.recovery_cp_op
     {
         finalize_recovery(mut r, now_ms, mut effects)
+        return
+    }
+
+    // If we are a newly elected primary in ViewChange waiting on a checkpoint to finish catchup:
+    if (r.status is .ViewChange) && r.dvc_quorum_won && r.primary() == r.config.replica_id {
+        if r.op >= r.dvc_win_op {
+            complete_view_change_as_primary(mut r, now_ms, mut effects)
+        } else if r.dvc_win_source != r.config.replica_id {
+            effects.push(Effect.Send {
+                to: r.dvc_win_source,
+                msg: Message.GetState {
+                    group_id: r.config.group_id,
+                    view: r.view,
+                    from: r.config.replica_id,
+                    from_op: r.op,
+                },
+            })
+        }
         return
     }
 
@@ -796,7 +831,12 @@ priv fn start_view_change(mut r: Replica, target_view: u64, now_ms: u64, mut eff
     r.dvc_best_log_view = 0u64
     r.dvc_best_op = 0u64
     r.dvc_best_commit_op = 0u64
+    r.dvc_best_from = r.config.replica_id
     r.dvc_best_entries.clear()
+    r.dvc_quorum_won = false
+    r.dvc_win_op = 0u64
+    r.dvc_win_commit = 0u64
+    r.dvc_win_source = r.config.replica_id
     r.last_vc_attempt_ms = now_ms
     r.last_heartbeat_sent_ms = now_ms
 
@@ -817,50 +857,37 @@ priv fn start_view_change(mut r: Replica, target_view: u64, now_ms: u64, mut eff
     }
 }
 
-/// Records a `DoViewChange` candidate on the new primary and transitions to `Normal` on quorum.
-priv fn absorb_do_view_change(
-    mut r: Replica,
-    from: u8,
-    log_view: u64,
-    op: u64,
-    commit_op: u64,
-    move entries: Vec<LogEntry>,
-    now_ms: u64,
-    mut effects: Vec<Effect>,
-) {
-    let bit = replica_bit(from)
-    if (r.dvc_received_mask & bit) != 0u64 {
-        return
+/// Computes effective checkpoint anchor `(cp_op, cp_view, cp_checksum)` when answering `GetState` or
+/// `Recovery`: if `req_start` was already overwritten by ring wrap (even when `r.checkpoint_op == 0`),
+/// advertises `(r.commit_op, r.view, r.last_committed_checksum)` so lagging peers request a snapshot
+/// instead of spinning forever on empty `NewState` responses.
+priv fn effective_checkpoint_for_start(r: Replica, req_start: u64) -> (u64, u64, u64) {
+    if r.checkpoint_op >= req_start {
+        return (r.checkpoint_op, r.checkpoint_view, r.checkpoint_checksum)
     }
-    r.dvc_received_mask = r.dvc_received_mask | bit
-    if commit_op > r.dvc_best_commit_op {
-        r.dvc_best_commit_op = commit_op
+    let oldest_ring_op = if r.op > r.ring.cap {
+        r.op - r.ring.cap + 1u64
+    } else {
+        1u64
     }
-    let is_first = std.u64.popcount(r.dvc_received_mask) == 1u64
-    let is_better = is_first
-        || (log_view > r.dvc_best_log_view)
-        || (log_view == r.dvc_best_log_view && op > r.dvc_best_op)
-    if is_better {
-        r.dvc_best_log_view = log_view
-        r.dvc_best_op = op
-        r.dvc_best_entries = move entries
+    let missing_slot = req_start <= r.commit_op && (r.ring.clone_entry(req_start) is .None)
+    if (req_start < oldest_ring_op || missing_slot) && r.commit_op > 0u64 {
+        return (r.commit_op, r.view, r.last_committed_checksum)
     }
+    (r.checkpoint_op, r.checkpoint_view, r.checkpoint_checksum)
+}
 
-    if std.u64.popcount(r.dvc_received_mask) < r.quorum() {
-        return
-    }
-
-    // Install winning log on the new primary.
-    let win_op = r.dvc_best_op
-    let win_commit = r.dvc_best_commit_op
-    let win_entries = std.mem.take(mut r.dvc_best_entries)
-
-    install_view_log(mut r, r.view, win_op, win_commit, win_entries, true, mut effects)
-
+/// Completes view-change promotion on the new primary ONLY after the full winning log up to
+/// `dvc_win_op` is installed locally (`r.op >= win_op`).
+priv fn complete_view_change_as_primary(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>) {
     // Persist `disk_view` BEFORE sending StartView (Vanlightly Defect #5).
     persist_view_if_higher(mut r, r.view, mut effects)
 
-    // Become active primary at `r.view`, guarding leader lease against previous primary overlap.
+    // Standard VSR / Figure-8 safety: once the view's canonical log is fully installed,
+    // advance `log_view = view` and fence reads until `commit_op >= view_start_op`.
+    r.log_view = r.view
+    r.view_start_op = r.op
+    r.dvc_quorum_won = false
     r.status = ReplicaStatus.Normal
     r.vc_backoff_shift = 0u64
     if r.view > r.voted_view {
@@ -881,7 +908,7 @@ priv fn absorb_do_view_change(
         primary: r.config.replica_id,
     })
 
-    // Broadcast StartView with the winning tail to every peer.
+    // Broadcast StartView with the byte-budgeted winning tail to every peer.
     let tail = r.ring.collect_tail(r.checkpoint_op + 1u64, r.op, MAX_VIEW_CHANGE_TAIL)
     let n = r.config.cluster_size
     for peer in 0u8..n {
@@ -901,8 +928,81 @@ priv fn absorb_do_view_change(
     }
 }
 
+/// Records a `DoViewChange` candidate on the new primary and transitions to `Normal` on quorum
+/// ONLY once the winning log up to `win_op` is completely installed locally.
+priv fn absorb_do_view_change(
+    mut r: Replica,
+    from: u8,
+    log_view: u64,
+    op: u64,
+    commit_op: u64,
+    move entries: Vec<LogEntry>,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    if r.dvc_quorum_won {
+        return
+    }
+    let bit = replica_bit(from)
+    if (r.dvc_received_mask & bit) != 0u64 {
+        return
+    }
+    r.dvc_received_mask = r.dvc_received_mask | bit
+    if commit_op > r.dvc_best_commit_op {
+        r.dvc_best_commit_op = commit_op
+    }
+    let is_first = std.u64.popcount(r.dvc_received_mask) == 1u64
+    let is_better = is_first
+        || (log_view > r.dvc_best_log_view)
+        || (log_view == r.dvc_best_log_view && op > r.dvc_best_op)
+    if is_better {
+        r.dvc_best_log_view = log_view
+        r.dvc_best_op = op
+        r.dvc_best_from = from
+        r.dvc_best_entries = move entries
+    }
+
+    if std.u64.popcount(r.dvc_received_mask) < r.quorum() {
+        return
+    }
+
+    let win_op = r.dvc_best_op
+    let win_commit = r.dvc_best_commit_op
+    let win_from = r.dvc_best_from
+    let win_entries = std.mem.take(mut r.dvc_best_entries)
+    let keep_local = win_from == r.config.replica_id
+
+    install_view_log(mut r, r.view, win_op, win_commit, win_entries, true, keep_local, mut effects)
+
+    // Persist `disk_view` before either promoting or fetching missing winning-log prefix.
+    persist_view_if_higher(mut r, r.view, mut effects)
+
+    if r.op >= win_op {
+        complete_view_change_as_primary(mut r, now_ms, mut effects)
+    } else {
+        // Winning log is longer than the inline DVC tail: stay in `ViewChange` and fetch missing
+        // prefix `[r.op + 1 ..]` from `win_from` BEFORE becoming primary / broadcasting StartView!
+        r.dvc_quorum_won = true
+        r.dvc_win_op = win_op
+        r.dvc_win_commit = win_commit
+        r.dvc_win_source = win_from
+        if win_from != r.config.replica_id {
+            effects.push(Effect.Send {
+                to: win_from,
+                msg: Message.GetState {
+                    group_id: r.config.group_id,
+                    view: r.view,
+                    from: r.config.replica_id,
+                    from_op: r.op,
+                },
+            })
+        }
+    }
+}
+
 /// Installs the canonical log from a `StartView`, `NewState`, `RecoveryResponse`, or winning
-/// `DoViewChange` quorum. Never truncates committed entries or rolls back `r.commit_op`.
+/// `DoViewChange` quorum. Never truncates committed entries, never rolls back `r.commit_op`, and
+/// never commits unverified/divergent local uncommitted entries.
 priv fn install_view_log(
     mut r: Replica,
     new_view: u64,
@@ -910,6 +1010,7 @@ priv fn install_view_log(
     win_commit: u64,
     entries: Vec<LogEntry>,
     as_primary: bool,
+    keep_local_uncommitted: bool,
     mut effects: Vec<Effect>,
 ) {
     // Discard any uncommitted suffix above `max(win_op, r.commit_op)`.
@@ -921,6 +1022,33 @@ priv fn install_view_log(
     }
     if r.max_buffered_op > safe_keep {
         r.max_buffered_op = safe_keep
+    }
+
+    // Safety guard (R6 & R8): when installing another primary's view/log (`!keep_local_uncommitted`),
+    // prove cryptographically that any retained local uncommitted prefix chains into `entries[0]`;
+    // otherwise discard ALL local uncommitted entries `> r.commit_op` BEFORE advancing `r.op` or
+    // committing so a deposed/blank replica can NEVER commit a divergent phantom entry!
+    if !keep_local_uncommitted && r.max_buffered_op > r.commit_op {
+        let prefix_verified: bool = if !entries.is_empty() && entries[0u64].op > r.commit_op + 1u64 {
+            let link_op = entries[0u64].op - 1u64
+            match r.ring.get_view(link_op) {
+                .Some(slot) => {
+                    !(slot.state is .Empty)
+                        && !(slot.state is .Corrupted)
+                        && slot.checksum == entries[0u64].parent_checksum
+                },
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if !prefix_verified {
+            r.ring.truncate_above(r.commit_op)
+            r.client_table.drop_inflight_above(r.commit_op)
+            r.op = r.commit_op
+            r.max_buffered_op = r.commit_op
+            r.last_prepared_checksum = r.last_committed_checksum
+        }
     }
 
     // Install entries from the tail, overwriting conflicting uncommitted slots > commit_op.
@@ -1030,7 +1158,10 @@ priv fn finalize_recovery(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>)
     r.last_primary_contact_ms = now_ms
     r.last_quorum_ack_ms = now_ms
 
-    install_view_log(mut r, target_view, target_op, target_commit, rec_entries, false, mut effects)
+    install_view_log(mut r, target_view, target_op, target_commit, rec_entries, false, false, mut effects)
+    if r.op >= target_op && r.log_view < target_view {
+        r.log_view = target_view
+    }
 
     let p = r.primary()
     effects.push(Effect.LeaderChanged {
@@ -1048,6 +1179,7 @@ priv fn finalize_recovery(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>)
                 commit_op: r.commit_op,
                 from: r.config.replica_id,
                 alive_mask: r.alive_mask(now_ms),
+                sent_at_ms: 0u64,
             },
         })
     }
@@ -1178,6 +1310,7 @@ pub fn Replica.on_tick(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>) {
                                 commit_op: r.commit_op,
                                 from: r.config.replica_id,
                                 alive_mask: alive,
+                                sent_at_ms: now_ms,
                             },
                         })
                     }
@@ -1236,6 +1369,18 @@ pub fn Replica.on_tick(mut r: Replica, now_ms: u64, mut effects: Vec<Effect>) {
     }
     if now_ms >= r.last_heartbeat_sent_ms + r.config.heartbeat_ms {
         r.last_heartbeat_sent_ms = now_ms
+        if r.dvc_quorum_won && r.primary() == r.config.replica_id && r.dvc_win_source != r.config.replica_id {
+            effects.push(Effect.Send {
+                to: r.dvc_win_source,
+                msg: Message.GetState {
+                    group_id: r.config.group_id,
+                    view: r.view,
+                    from: r.config.replica_id,
+                    from_op: r.op,
+                },
+            })
+            return
+        }
         let alive = r.alive_mask(now_ms)
         for peer in 0u8..n {
             if peer != r.config.replica_id {
@@ -1292,7 +1437,9 @@ priv fn maybe_rejoin_live_view(mut r: Replica, view: u64, from: u8, now_ms: u64)
         r.lease_valid_until_ms = 0u64
         r.dkt.clear()
         r.last_primary_contact_ms = now_ms
-        if r.op > r.commit_op {
+        // R5: keep already-prepared suffix if it belongs to this exact view (`r.log_view == view`);
+        // truncating it would drop ops this backup already PrepareOk'd and the primary committed!
+        if r.op > r.commit_op && r.log_view != view {
             r.ring.truncate_above(r.commit_op)
             r.client_table.drop_inflight_above(r.commit_op)
             r.op = r.commit_op
@@ -1483,13 +1630,25 @@ pub fn Replica.on_message(
             if !r.is_primary() || view != r.view {
                 return
             }
-            r.peer_lease_ack_ms[from.to_u64()] = if now_ms == 0u64 { 1u64 } else { now_ms }
+            // Anchor lease ack at Prepare send time (not ack receipt time) to prevent delayed-ack overlap.
+            let send_ts: u64 = match r.ring.get_view(op) {
+                .Some(slot) => if slot.leader_ts_ms > 0u64 && slot.leader_ts_ms <= now_ms {
+                    slot.leader_ts_ms
+                } else {
+                    now_ms
+                },
+                .None => now_ms,
+            }
+            let anchor = if send_ts == 0u64 { 1u64 } else { send_ts }
+            if anchor > r.peer_lease_ack_ms[from.to_u64()] {
+                r.peer_lease_ack_ms[from.to_u64()] = anchor
+            }
             let _ = r.ring.record_ack(op, checksum, from)
             advance_primary_commits(mut r, mut effects)
             recompute_leader_lease(mut r, now_ms)
         },
 
-        Message.Commit { group_id, view, commit_op, from, alive_mask } => {
+        Message.Commit { group_id, view, commit_op, from, alive_mask, sent_at_ms } => {
             if group_id != r.config.group_id || from >= r.config.cluster_size {
                 return
             }
@@ -1514,6 +1673,16 @@ pub fn Replica.on_message(
             if view < r.view || !(r.status is .Normal) {
                 return
             }
+            // R3 fast blank primary restart guard: a valid primary's `commit_op` never resets to 0
+            // after we have committed ops in this view. Depose immediately via view change and never
+            // renew lease on a regressed `commit_op < r.commit_op`.
+            if from == r.primary() && commit_op < r.commit_op {
+                if commit_op == 0u64 && r.commit_op > 0u64 {
+                    let next_v = select_quorum_connected_view(r, r.view + 1u64, now_ms)
+                    start_view_change(mut r, next_v, now_ms, mut effects)
+                }
+                return
+            }
             if from == r.primary() {
                 r.last_primary_contact_ms = now_ms
             }
@@ -1526,6 +1695,7 @@ pub fn Replica.on_message(
                     commit_op: r.commit_op,
                     from: r.config.replica_id,
                     alive_mask: r.alive_mask(now_ms),
+                    sent_at_ms,
                 },
             })
             // If behind primary's commit_op, pull missing ops (GetState for large gaps, NACK for small).
@@ -1566,14 +1736,23 @@ pub fn Replica.on_message(
             }
         },
 
-        Message.HeartbeatOk { group_id, view, commit_op: _, from, alive_mask } => {
+        Message.HeartbeatOk { group_id, view, commit_op: _, from, alive_mask, sent_at_ms } => {
             if group_id != r.config.group_id || from >= r.config.cluster_size {
                 return
             }
             note_peer_contact(mut r, from, now_ms)
             r.peer_reported_alive[from.to_u64()] = alive_mask
             if r.is_primary() && view == r.view {
-                r.peer_lease_ack_ms[from.to_u64()] = if now_ms == 0u64 { 1u64 } else { now_ms }
+                // Anchor lease at echoed heartbeat send time (never ack receipt time).
+                let anchor_raw = if sent_at_ms > 0u64 && sent_at_ms <= now_ms {
+                    sent_at_ms
+                } else {
+                    now_ms
+                }
+                let anchor = if anchor_raw == 0u64 { 1u64 } else { anchor_raw }
+                if anchor > r.peer_lease_ack_ms[from.to_u64()] {
+                    r.peer_lease_ack_ms[from.to_u64()] = anchor
+                }
                 recompute_leader_lease(mut r, now_ms)
             }
         },
@@ -1636,11 +1815,17 @@ pub fn Replica.on_message(
                 return
             }
             note_peer_contact(mut r, from, now_ms)
-            if !(r.status is .Normal) || view > r.view {
+            // Answer GetState when Normal (`view <= r.view`) OR during same-view ViewChange
+            // so a newly elected primary with lag > MAX_VIEW_CHANGE_TAIL can fetch the missing
+            // winning-log prefix before entering Normal!
+            let allow = ((r.status is .Normal) && view <= r.view)
+                || ((r.status is .ViewChange) && view == r.view)
+            if !allow {
                 return
             }
             let req_start = from_op + 1u64
-            let min_avail = r.checkpoint_op + 1u64
+            let (cp_op, cp_view, cp_ck) = effective_checkpoint_for_start(r, req_start)
+            let min_avail = cp_op + 1u64
             let start_op = if req_start < min_avail { min_avail } else { req_start }
             let entries = r.ring.collect_range(start_op, r.op, MAX_VIEW_CHANGE_TAIL)
             effects.push(Effect.Send {
@@ -1651,9 +1836,9 @@ pub fn Replica.on_message(
                     from: r.config.replica_id,
                     op: r.op,
                     commit_op: r.commit_op,
-                    checkpoint_op: r.checkpoint_op,
-                    checkpoint_view: r.checkpoint_view,
-                    checkpoint_checksum: r.checkpoint_checksum,
+                    checkpoint_op: cp_op,
+                    checkpoint_view: cp_view,
+                    checkpoint_checksum: cp_ck,
                     entries: move entries,
                 },
             })
@@ -1681,6 +1866,49 @@ pub fn Replica.on_message(
             if view < r.view || view < r.disk_view || view < r.checkpoint_view {
                 return
             }
+
+            // R1/R1b: newly elected primary still in ViewChange fetching missing winning-log prefix.
+            if (r.status is .ViewChange)
+                && r.dvc_quorum_won
+                && r.primary() == r.config.replica_id
+                && view == r.view
+            {
+                if checkpoint_op > r.op && checkpoint_op > r.checkpoint_op {
+                    effects.push(Effect.NeedCheckpoint {
+                        group_id: r.config.group_id,
+                        from,
+                        checkpoint_op,
+                        checkpoint_view,
+                        checkpoint_checksum,
+                    })
+                    return
+                }
+                install_view_log(
+                    mut r,
+                    r.view,
+                    r.dvc_win_op,
+                    r.dvc_win_commit,
+                    entries,
+                    true,
+                    true,
+                    mut effects,
+                )
+                if r.op >= r.dvc_win_op {
+                    complete_view_change_as_primary(mut r, now_ms, mut effects)
+                } else if from != r.config.replica_id {
+                    effects.push(Effect.Send {
+                        to: from,
+                        msg: Message.GetState {
+                            group_id: r.config.group_id,
+                            view: r.view,
+                            from: r.config.replica_id,
+                            from_op: r.op,
+                        },
+                    })
+                }
+                return
+            }
+
             // Vanlightly Defect #3 (`FixNewStateGuard`): same-view NewState on a Normal replica
             // must strictly advance `(op, commit_op)` so delayed messages can never roll back log!
             if view == r.view && (r.status is .Normal) {
@@ -1724,7 +1952,11 @@ pub fn Replica.on_message(
                 r.last_primary_contact_ms = now_ms
             }
 
-            install_view_log(mut r, view, op, commit_op, entries, false, mut effects)
+            let keep_local = !advanced_view && view == r.log_view
+            install_view_log(mut r, view, op, commit_op, entries, false, keep_local, mut effects)
+            if r.op >= op && r.log_view < r.view {
+                r.log_view = r.view
+            }
 
             let p = r.primary()
             if p != r.config.replica_id {
@@ -1742,6 +1974,7 @@ pub fn Replica.on_message(
                         commit_op: r.commit_op,
                         from: r.config.replica_id,
                         alive_mask: r.alive_mask(now_ms),
+                        sent_at_ms: 0u64,
                     },
                 })
             }
@@ -1757,7 +1990,8 @@ pub fn Replica.on_message(
                 return
             }
             if r.is_primary() {
-                let entries = r.ring.collect_range(r.checkpoint_op + 1u64, r.op, MAX_VIEW_CHANGE_TAIL)
+                let (cp_op, cp_view, cp_ck) = effective_checkpoint_for_start(r, 1u64)
+                let entries = r.ring.collect_range(cp_op + 1u64, r.op, MAX_VIEW_CHANGE_TAIL)
                 effects.push(Effect.Send {
                     to: from,
                     msg: Message.RecoveryResponse {
@@ -1768,9 +2002,9 @@ pub fn Replica.on_message(
                         is_primary: true,
                         op: r.op,
                         commit_op: r.commit_op,
-                        checkpoint_op: r.checkpoint_op,
-                        checkpoint_view: r.checkpoint_view,
-                        checkpoint_checksum: r.checkpoint_checksum,
+                        checkpoint_op: cp_op,
+                        checkpoint_view: cp_view,
+                        checkpoint_checksum: cp_ck,
                         entries: move entries,
                     },
                 })
@@ -2014,7 +2248,10 @@ pub fn Replica.on_message(
             r.dkt.clear()
             r.last_primary_contact_ms = now_ms
 
-            install_view_log(mut r, new_view, op, commit_op, entries, false, mut effects)
+            install_view_log(mut r, new_view, op, commit_op, entries, false, false, mut effects)
+            if r.op >= op && r.log_view < new_view {
+                r.log_view = new_view
+            }
 
             effects.push(Effect.LeaderChanged {
                 group_id: r.config.group_id,
@@ -2040,6 +2277,7 @@ pub fn Replica.on_message(
                     commit_op: r.commit_op,
                     from: r.config.replica_id,
                     alive_mask: r.alive_mask(now_ms),
+                    sent_at_ms: 0u64,
                 },
             })
         },

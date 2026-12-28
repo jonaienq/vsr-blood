@@ -151,17 +151,19 @@ pub fn encode_message(msg: Message, mut out: std.bytes.Bytes) fails { WireError 
             out.push_byte(from)
             out.push_u64_le(checksum)
         },
-        Message.Commit { view, commit_op, from, alive_mask, .. } => {
+        Message.Commit { view, commit_op, from, alive_mask, sent_at_ms, .. } => {
             out.push_u64_le(view)
             out.push_u64_le(commit_op)
             out.push_byte(from)
             out.push_u64_le(alive_mask)
+            out.push_u64_le(sent_at_ms)
         },
-        Message.HeartbeatOk { view, commit_op, from, alive_mask, .. } => {
+        Message.HeartbeatOk { view, commit_op, from, alive_mask, sent_at_ms, .. } => {
             out.push_u64_le(view)
             out.push_u64_le(commit_op)
             out.push_byte(from)
             out.push_u64_le(alive_mask)
+            out.push_u64_le(sent_at_ms)
         },
         Message.RequestPrepare { view, op, from, .. } => {
             out.push_u64_le(view)
@@ -296,13 +298,15 @@ pub fn decode_message(buf: [u8]) -> (Message, u64) fails { WireError } {
         let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
         let .Some(from) = r.u8() else { fail WireError.Truncated }
         let .Some(alive_mask) = r.u64_le() else { fail WireError.Truncated }
-        Message.Commit { group_id, view, commit_op, from, alive_mask }
+        let .Some(sent_at_ms) = r.u64_le() else { fail WireError.Truncated }
+        Message.Commit { group_id, view, commit_op, from, alive_mask, sent_at_ms }
     } else if tag == TAG_HEARTBEAT_OK {
         let .Some(view) = r.u64_le() else { fail WireError.Truncated }
         let .Some(commit_op) = r.u64_le() else { fail WireError.Truncated }
         let .Some(from) = r.u8() else { fail WireError.Truncated }
         let .Some(alive_mask) = r.u64_le() else { fail WireError.Truncated }
-        Message.HeartbeatOk { group_id, view, commit_op, from, alive_mask }
+        let .Some(sent_at_ms) = r.u64_le() else { fail WireError.Truncated }
+        Message.HeartbeatOk { group_id, view, commit_op, from, alive_mask, sent_at_ms }
     } else if tag == TAG_REQUEST_PREPARE {
         let .Some(view) = r.u64_le() else { fail WireError.Truncated }
         let .Some(op) = r.u64_le() else { fail WireError.Truncated }
