@@ -462,6 +462,68 @@ test "reconfig_rejects_two_server_swap_and_overlapping_reconfig" {
     assert overlap == .Err(ProposeError.ReconfigInFlight)
 }
 
+/// Regression: if an uncommitted `propose_reconfig` is truncated by a view change (log rollback to
+/// `commit_op`), `pending_reconfig_op` MUST clear so future `propose_reconfig` calls do not
+/// permanently deadlock with phantom `ProposeError.ReconfigInFlight`.
+test "reconfig_clears_stale_pending_reconfig_op_after_view_change_truncation" {
+    let base_cfg = Config { group_id: 0u16, cluster_size: 3u8 }
+    let r0 = Replica.new_with_membership(base_cfg, 0u16, 0u64, [0u16, 1u16, 2u16])
+    let fx0: Vec<Effect> = []
+    // Primary r0 proposes an uncommitted reconfig at op=1 (`pending_reconfig_op == 1`).
+    let op1 = try r0.propose_reconfig([0u16, 1u16, 2u16, 3u16], 100u64, mut fx0)
+    assert op1 == .Ok(1u64)
+    assert r0.pending_reconfig_op == 1u64
+
+    // Simulate view change to view 3 (where r0 becomes primary again, winning log has op=0, commit=0,
+    // so uncommitted op=1 is truncated).
+    let fx_vc: Vec<Effect> = []
+    r0.on_message(
+        Message.StartViewChange { group_id: 0u16, new_view: 3u64, from: 1u8, alive_mask: 7u64 },
+        200u64,
+        mut fx_vc,
+    )
+    r0.on_message(
+        Message.StartViewChange { group_id: 0u16, new_view: 3u64, from: 2u8, alive_mask: 7u64 },
+        201u64,
+        mut fx_vc,
+    )
+    r0.on_message(
+        Message.DoViewChange {
+            group_id: 0u16,
+            new_view: 3u64,
+            log_view: 1u64,
+            op: 0u64,
+            commit_op: 0u64,
+            from: 1u8,
+            entries: [],
+        },
+        202u64,
+        mut fx_vc,
+    )
+    r0.on_message(
+        Message.DoViewChange {
+            group_id: 0u16,
+            new_view: 3u64,
+            log_view: 1u64,
+            op: 0u64,
+            commit_op: 0u64,
+            from: 2u8,
+            entries: [],
+        },
+        203u64,
+        mut fx_vc,
+    )
+    assert r0.status is .Normal
+    assert r0.is_primary()
+    assert r0.op == 0u64
+    assert r0.pending_reconfig_op == 0u64
+
+    // New propose_reconfig MUST succeed instead of returning phantom ReconfigInFlight!
+    let fx_new: Vec<Effect> = []
+    let op_retry = try r0.propose_reconfig([0u16, 1u16, 2u16, 3u16], 300u64, mut fx_new)
+    assert op_retry == .Ok(1u64)
+}
+
 /// Epoch fencing: stale-epoch messages are dropped silently; newer-epoch messages emit `NeedConfig`.
 test "envelope_epoch_fencing_drops_stale_and_requests_newer_config" {
     let cfg = Config { group_id: 0u16, cluster_size: 3u8 }

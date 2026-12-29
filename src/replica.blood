@@ -607,6 +607,9 @@ pub fn Replica.install_checkpoint(
         r.op = cp_op
         r.max_buffered_op = cp_op
         r.last_prepared_checksum = cp_checksum
+        r.pending_reconfig_op = 0u64
+    } else if r.pending_reconfig_op <= r.commit_op {
+        r.pending_reconfig_op = 0u64
     }
 
     // If we were waiting for a checkpoint to complete VSR §4.3 volatile recovery, finish now!
@@ -809,6 +812,27 @@ priv fn maybe_apply_reconfig_entry(
     }
 }
 
+/// Recomputes `r.pending_reconfig_op` strictly from actual uncommitted reconfig entries currently
+/// present in `(r.commit_op + 1)..=r.op` so a view-change log truncation, checkpoint install, or
+/// view rejoin can NEVER leave a phantom `pending_reconfig_op` blocking future reconfigurations,
+/// while still enforcing Ongaro §4.1 when an uncommitted reconfig survives into a new view.
+priv fn sync_pending_reconfig_op(mut r: Replica) {
+    let found: u64 = 0u64
+    let cur = r.commit_op + 1u64
+    while cur <= r.op {
+        if r.ring.get_view(cur) is .Some(slot) {
+            if !(slot.state is .Empty)
+                && !(slot.state is .Corrupted)
+                && decode_reconfig_payload(slot.payload.view_of()).is_some()
+            {
+                found = cur
+            }
+        }
+        cur += 1u64
+    }
+    r.pending_reconfig_op = found
+}
+
 /// Proposes a single-server membership change (`|new_voters Δ old_voters| == 1`) committed
 /// through this group's VSR log (Ongaro §4.1 quorum intersection invariant).
 pub fn Replica.propose_reconfig(
@@ -823,6 +847,9 @@ pub fn Replica.propose_reconfig(
     let cur_primary = r.primary()
     if cur_primary != r.config.replica_id {
         fail ProposeError.NotPrimary { primary_hint: cur_primary }
+    }
+    if r.pending_reconfig_op > r.commit_op {
+        sync_pending_reconfig_op(mut r)
     }
     if r.pending_reconfig_op > r.commit_op {
         fail ProposeError.ReconfigInFlight
@@ -1079,6 +1106,7 @@ pub fn Replica.restore_from_disk(
         }
     }
     r.view_start_op = r.op
+    sync_pending_reconfig_op(mut r)
     if r.config.cluster_size <= 1u8 && !r.retired {
         r.lease_valid_until_ms = std.u64.MAX
     } else if !r.retired && r.view > 0u64 && r.log_view < r.view && r.is_primary() {
@@ -1705,6 +1733,7 @@ priv fn install_view_log(
 
     // Advance commits up to `min(win_commit, r.op)`.
     advance_backup_commits(mut r, win_commit, mut effects)
+    sync_pending_reconfig_op(mut r)
 
     // Request any remaining gap via GetState so multi-chunk catchup or checkpoint sync runs cleanly.
     if r.op < win_op {
@@ -2042,6 +2071,7 @@ priv fn maybe_rejoin_live_view(mut r: Replica, view: u64, from: u8, now_ms: u64)
             r.max_buffered_op = r.commit_op
             r.last_prepared_checksum = r.last_committed_checksum
         }
+        sync_pending_reconfig_op(mut r)
     }
 }
 
