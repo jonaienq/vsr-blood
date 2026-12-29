@@ -617,4 +617,95 @@ test "voted_view_above_live_view_heals_without_livelock_and_reset_liveness_works
     }
 }
 
+/// Regression test: a blank restarted pod with `disk_view > 0` and 0 WAL/checkpoint entries MUST
+/// restore `log_view == 0` so it can NEVER outrank a lower-view quorum holding committed ops.
+test "restore_from_disk_never_inflates_log_view_without_entries" {
+    let cfg = Config { group_id: 0u16, cluster_size: 3u8 }
+    let pods: Vec<Replica> = [
+        Replica.new_with_membership(cfg, 0u16, 0u64, [0u16, 1u16, 2u16]),
+        Replica.new_with_membership(cfg, 1u16, 0u64, [0u16, 1u16, 2u16]),
+        Replica.new_with_membership(cfg, 2u16, 0u64, [0u16, 1u16, 2u16]),
+    ]
+    let q: Vec<(u16, Envelope)> = []
+    // Commit 3 ops in view 0 on pods 0 and 1, then deliver primary's Commit heartbeat.
+    for i in 1u64..=3u64 {
+        let fx: Vec<Effect> = []
+        let _ = try pods[0u64].propose_client(1u64, i, rtest_payload(i), [], 100u64 + i, mut fx)
+        rtest_emit_from(pods, 0u64, move fx, mut q)
+        rtest_drain_envelopes(mut pods, mut q, 100u64 + i)
+    }
+    let hb_fx: Vec<Effect> = []
+    pods[0u64].on_tick(300u64, mut hb_fx)
+    rtest_emit_from(pods, 0u64, move hb_fx, mut q)
+    rtest_drain_envelopes(mut pods, mut q, 305u64)
+    assert pods[0u64].commit_op == 3u64
+    assert pods[1u64].commit_op == 3u64
+
+    // Pod 2 crashes and restarts fresh after persisting `disk_view = 5` with ZERO checkpoint/WAL entries.
+    pods[2u64] = Replica.new_with_membership(cfg, 2u16, 0u64, [0u16, 1u16, 2u16])
+    pods[2u64].restore_from_disk(5u64, 0u64, [0u16, 1u16, 2u16], 0u64, 0u64, 0u64, 0u64, [], 500u64)
+    assert pods[2u64].disk_view == 5u64
+    assert pods[2u64].view == 5u64
+    assert pods[2u64].log_view == 0u64
+    assert pods[2u64].op == 0u64
+
+    // Partition pod 0 (simulating pod 0 crash) and run ViewChange to view 5 (led by pod 2):
+    // pod 1 (`log_view=0, op=3`) + pod 2 (`log_view=0, op=0`) form a quorum; pod 1 MUST win!
+    let dvc_q: Vec<(u16, Envelope)> = []
+    let svc2 = Message.StartViewChange { group_id: 0u16, new_view: 5u64, from: 2u8, alive_mask: 6u64 }
+    let svc1 = Message.StartViewChange { group_id: 0u16, new_view: 5u64, from: 1u8, alive_mask: 6u64 }
+    dvc_q.push((1u16, Envelope { config_epoch: 0u64, msg: move svc2 }))
+    dvc_q.push((2u16, Envelope { config_epoch: 0u64, msg: move svc1 }))
+    let steps: u64 = 0u64
+    while !dvc_q.is_empty() && steps < 64u64 {
+        steps += 1u64
+        let batch = std.mem.take(mut dvc_q)
+        for (dst, env) in move batch {
+            if dst == 0u16 {
+                continue
+            }
+            let fx: Vec<Effect> = []
+            pods[dst.to_u64()].on_envelope(move env, 2_050u64 + steps, mut fx)
+            rtest_emit_from(pods, dst.to_u64(), move fx, mut dvc_q)
+        }
+    }
+
+    assert pods[2u64].status is .Normal
+    assert pods[2u64].view == 5u64
+    assert pods[2u64].commit_op == 3u64
+    assert pods[2u64].op == 3u64
+}
+
+/// Regression test: retiring a replica via `install_membership` advances `r.view = new_view` so
+/// `Effect.LeaderChanged` reports the authoritative primary for `new_view`, and `enter_recovering`
+/// puts a restored replica into non-voting §4.3 `Recovering` mode until peers answer.
+test "install_membership_retired_view_and_enter_recovering" {
+    let cfg = Config { group_id: 0u16, cluster_size: 3u8 }
+    let r = Replica.new_with_membership(cfg, 0u16, 0u64, [0u16, 1u16, 2u16])
+    let fx: Vec<Effect> = []
+    let ok = r.install_membership(1u64, [1u16, 2u16, 3u16], 5u64, 0u64, 0u64, 0u64, 100u64, mut fx)
+    assert ok
+    assert r.retired
+    assert r.view == 5u64
+    let saw_leader_v5 = false
+    for e in fx {
+        if e is Effect.LeaderChanged { view, primary, .. } {
+            assert view == 5u64
+            assert primary == primary_for_view(0u16, 5u64, 3u8)
+            saw_leader_v5 = true
+        }
+    }
+    assert saw_leader_v5
+
+    let r2 = Replica.new_with_membership(cfg, 1u16, 2u64, [0u16, 1u16, 2u16])
+    r2.restore_from_disk(4u64, 2u64, [0u16, 1u16, 2u16], 0u64, 0u64, 0u64, 0u64, [], 200u64)
+    let rfx: Vec<Effect> = []
+    r2.enter_recovering(777u64, 250u64, mut rfx)
+    assert r2.status is .Recovering
+    assert r2.disk_view == 4u64
+    assert r2.config_epoch == 2u64
+    assert r2.recovery_nonce == 777u64
+    assert rfx.len() == 2u64
+}
+
 

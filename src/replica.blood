@@ -914,6 +914,9 @@ pub fn Replica.install_membership(
                 cluster_size: new_n,
                 ..r.config
             }
+            if new_view > r.view {
+                r.view = new_view
+            }
             r.lease_valid_until_ms = 0u64
             r.status = ReplicaStatus.Normal
         },
@@ -1012,12 +1015,16 @@ pub fn Replica.restore_from_disk(
     let base_v = if disk_view > cp_view { disk_view } else { cp_view }
     r.disk_view = base_v
     r.view = base_v
-    r.log_view = base_v
+    // Safety invariant: `log_view` MUST reflect only durable data (`cp_op > 0` or replayed WAL
+    // entries), NEVER a bare `disk_view` vote promise with zero entries — otherwise a blank
+    // restarted pod could outrank a lower-view quorum holding committed ops during ViewChange.
+    r.log_view = if cp_op > 0u64 { cp_view } else { 0u64 }
     r.voted_view = base_v
     r.checkpoint_op = cp_op
     r.checkpoint_view = cp_view
     r.checkpoint_checksum = cp_ck
     r.ring.compact_through(cp_op)
+    r.ring.truncate_above(cp_op)
     r.op = cp_op
     r.max_buffered_op = cp_op
     r.commit_op = cp_op
@@ -1074,6 +1081,59 @@ pub fn Replica.restore_from_disk(
     r.view_start_op = r.op
     if r.config.cluster_size <= 1u8 && !r.retired {
         r.lease_valid_until_ms = std.u64.MAX
+    } else if !r.retired && r.view > 0u64 && r.log_view < r.view && r.is_primary() {
+        // Safety invariant: never wake up as a `Normal` primary for a persisted `disk_view`
+        // without durable entries from that view (e.g. crashed mid-view-change before winning).
+        // Start in `ViewChange` so this node must win a DoViewChange quorum before leading.
+        r.status = ReplicaStatus.ViewChange
+        r.svc_votes_mask = replica_bit(r.config.replica_id)
+        r.last_vc_attempt_ms = now_ms
+    }
+}
+
+/// Transitions an existing replica into non-voting VSR §4.3 `Recovering` mode (e.g. after
+/// quarantining corrupt WAL/snapshot files on startup), preserving `config_epoch`, `voters`,
+/// `disk_view`, and `voted_view` while broadcasting `Message.Recovery` to all peers.
+pub fn Replica.enter_recovering(
+    mut r: Replica,
+    nonce: u64,
+    now_ms: u64,
+    mut effects: Vec<Effect>,
+) {
+    if r.retired || r.config.cluster_size <= 1u8 {
+        return
+    }
+    let eff_nonce = if nonce == 0u64 { 1u64 } else { nonce }
+    r.status = ReplicaStatus.Recovering
+    r.lease_valid_until_ms = 0u64
+    r.dkt.clear()
+    r.recovery_nonce = eff_nonce
+    r.recovery_resp_mask = 0u64
+    r.recovery_best_view = r.disk_view
+    r.recovery_primary_seen = false
+    r.recovery_op = 0u64
+    r.recovery_commit_op = 0u64
+    r.recovery_cp_op = 0u64
+    r.recovery_cp_view = 0u64
+    r.recovery_cp_ck = 0u64
+    r.recovery_entries.clear()
+    r.last_primary_contact_ms = now_ms
+    r.last_heartbeat_sent_ms = now_ms
+    r.last_quorum_ack_ms = now_ms
+    r.last_vc_attempt_ms = now_ms
+
+    let n = r.config.cluster_size
+    for peer in 0u8..n {
+        if peer != r.config.replica_id {
+            effects.push(Effect.Send {
+                to: peer,
+                msg: Message.Recovery {
+                    group_id: r.config.group_id,
+                    from: r.config.replica_id,
+                    nonce: eff_nonce,
+                },
+            })
+        }
     }
 }
 
